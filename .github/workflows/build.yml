@@ -56,6 +56,10 @@ env:
   # GCC 4.9 aarch64 (LineageOS mirror dari AOSP prebuilts)
   GCC_REPO: https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9
   GCC_BRANCH: lineage-18.1
+  # GCC 4.9 arm32: wajib karena arch/arm64/Makefile butuh CROSS_COMPILE_ARM32
+  # saat CONFIG_COMPAT_VDSO=y (defconfig lavender), tanpa itu make berhenti.
+  GCC32_REPO: https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9
+  GCC32_BRANCH: lineage-18.1
   KERNEL_NAME: lavender-KSU-Next-SUSFS
 
 jobs:
@@ -96,6 +100,14 @@ jobs:
           test -x gcc64/bin/aarch64-linux-android-gcc
           echo "CROSS_COMPILE=${GITHUB_WORKSPACE}/gcc64/bin/aarch64-linux-android-" >> "${GITHUB_ENV}"
           gcc64/bin/aarch64-linux-android-gcc --version | head -1
+
+      - name: Clone GCC 4.9 arm32 toolchain (compat vDSO)
+        run: |
+          git clone --depth 1 --branch "${{ env.GCC32_BRANCH }}" "${{ env.GCC32_REPO }}" gcc32
+          test -x gcc32/bin/arm-linux-androideabi-gcc
+          test -x gcc32/bin/arm-linux-androideabi-ld
+          echo "CROSS_COMPILE_ARM32=${GITHUB_WORKSPACE}/gcc32/bin/arm-linux-androideabi-" >> "${GITHUB_ENV}"
+          gcc32/bin/arm-linux-androideabi-gcc --version | head -1
 
       # -------------------------------------------------------------------
       # 1) KernelSU-Next legacy integration (official setup.sh)
@@ -240,12 +252,13 @@ jobs:
         working-directory: kernel
         env:
           CROSS_COMPILE: ${{ env.CROSS_COMPILE }}
+          CROSS_COMPILE_ARM32: ${{ env.CROSS_COMPILE_ARM32 }}
         run: |
-          make O=out ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" -j"$(nproc)" "${DEFCONFIG}"
+          make O=out ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" CROSS_COMPILE_ARM32="${CROSS_COMPILE_ARM32}" -j"$(nproc)" "${DEFCONFIG}"
           cat ksu_susfs.fragment >> out/.config
-          make O=out ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" olddefconfig
+          make O=out ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" CROSS_COMPILE_ARM32="${CROSS_COMPILE_ARM32}" olddefconfig
           echo "=== relevant .config symbols ==="
-          grep -E "^#? CONFIG_KSU|^#? CONFIG_KPROBE|CONFIG_OVERLAY_FS=y" out/.config | sort
+          grep -E "^#? CONFIG_KSU|^#? CONFIG_KPROBE|CONFIG_COMPAT_VDSO=|CONFIG_OVERLAY_FS=y" out/.config | sort
 
       # -------------------------------------------------------------------
       # 4) Build Image.gz-dtb
@@ -254,10 +267,11 @@ jobs:
         working-directory: kernel
         env:
           CROSS_COMPILE: ${{ env.CROSS_COMPILE }}
+          CROSS_COMPILE_ARM32: ${{ env.CROSS_COMPILE_ARM32 }}
           KBUILD_BUILD_USER: dola
           KBUILD_BUILD_HOST: github
         run: |
-          make O=out ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" -j"$(nproc)" Image.gz-dtb
+          make O=out ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" CROSS_COMPILE_ARM32="${CROSS_COMPILE_ARM32}" -j"$(nproc)" Image.gz-dtb
           ls -lh out/arch/arm64/boot/Image.gz-dtb
           file out/arch/arm64/boot/Image.gz-dtb || true
 
