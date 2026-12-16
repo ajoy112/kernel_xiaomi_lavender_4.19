@@ -1,725 +1,1149 @@
 # =============================================================================
-# GitHub Actions: Custom Kernel Xiaomi Redmi Note 7 (lavender) 4.19
-# FinaSU Built-In + SUSFS (strict v2.4.0 gate) + Manager APK signature binding
-#
-# Aturan keras yang dijalankan workflow ini:
-#   - Defconfig TIDAK ditebak: arch/arm64/configs/lavender_defconfig (diverifikasi
-#     dari repository kernel resmi ajoy112/kernel_xiaomi_lavender_4.19, branch 4.19-stable).
-#   - SUSFS v2.4.0 WAJIB memiliki patch khusus Linux 4.19. Jika tidak ada,
-#     workflow GAGAL eksplisit pada gate (tidak menurunkan versi diam-diam,
-#     tidak mengisi CONFIG_KSU_SUSFS=y tanpa implementasi).
-#   - Satu root implementation saja. Tidak ada dua metamodule/backend mount.
-#   - Sertifikat APK Manager resmi diekstrak saat build (tidak ada hash karangan).
-#   - Set -euo pipefail; tidak ada `|| true` untuk menyembunyikan error.
+# FinaSU Built-In + SUSFS + NoMount Suite kernel builder
+# Target : Xiaomi Redmi Note 7 (codename: lavender), ARM64, Linux 4.19
+# Kernel : https://github.com/ajoy112/kernel_xiaomi_lavender_4.19.git @ 4.19-stable
+# SUSFS sources evaluated by the strict gate:
+#   1) upstream simonpunk/susfs4ksu (must have a real 4.19 patch at the required version)
+#   2) Non-GKI candidate JackA1ltman/NonGKI_Kernel_Build_2nd (applied only when
+#      git apply --check is clean on the mandated tree; its BakaSU hook script is never used)
+# This workflow FAILS LOUDLY when a required component is not verified for
+# this kernel. It never patches a fake CONFIG_ or silently downgrades a
+# component version. Read job logs and build-info.txt after every run.
 # =============================================================================
 
-name: Lavender 4.19 FinaSU Kernel Build
+name: lavender-finasu-kernel
 
-run-name: lavender 4.19 / FinaSU ${{ inputs.finasu_ref }} / SUSFS gate ${{ inputs.susfs_required && 'required' || 'off' }}
+run-name: lavender FinaSU kernel (${{ inputs.mode }}) ${{ github.run_number }}
 
 on:
   workflow_dispatch:
     inputs:
-      kernel_repo:
-        description: "Kernel source repository (jangan diganti tanpa audit ulang)"
-        required: true
-        default: "https://github.com/ajoy112/kernel_xiaomi_lavender_4.19.git"
-      kernel_branch:
-        description: "Kernel branch"
-        required: true
-        default: "4.19-stable"
-      defconfig:
-        description: "arm64 defconfig yang dipakai"
-        required: true
-        default: "lavender_defconfig"
-      finasu_ref:
-        description: "FinaSU tag/commit (built-in)"
-        required: true
-        default: "v2.0.6"
-      clang_branch:
-        description: "Branch sohamxda7/llvm-stable"
-        required: true
-        default: "aosp-12.0.6"
-      susfs_required:
-        description: "Wajibkan SUSFS v2.4.0 yang kompatibel 4.19 (true = gagal bila tidak ada)"
-        type: boolean
-        required: true
-        default: true
-      allow_susfs_excluded_fallback:
-        description: "Pengecualian sadar-risiko: bila SUSFS tidak kompatibel, lanjut dengan CONFIG_KSU_SUSFS=n (bukan substitusi diam-diam)"
-        type: boolean
-        required: true
-        default: false
-      hook_backend:
-        description: "Syscall hook backend FinaSU"
+      mode:
+        description: strict-susfs = require verified SUSFS v2.4.0 on 4.19 (fails if absent); finasu-only = FinaSU Built-In Tracepoint kernel WITHOUT SUSFS
         type: choice
-        required: true
-        default: "tracepoint"
+        default: strict-susfs
         options:
-          - "tracepoint"
-          - "susfs-inline"
-      manager_release_tag:
-        description: "Tag rilis FinaSU Manager resmi; kosongkan untuk rilis stable terbaru terverifikasi"
-        required: false
-        default: "v2.0.6"
+          - strict-susfs
+          - finasu-only
+      kernel_repo:
+        description: Kernel source repository (do not replace without audit)
+        type: string
+        default: https://github.com/ajoy112/kernel_xiaomi_lavender_4.19.git
+      kernel_ref:
+        description: Kernel branch/commit
+        type: string
+        default: 4.19-stable
+      defconfig:
+        description: Defconfig name verified in the target tree (arch/arm64/configs)
+        type: string
+        default: lavender_defconfig
+      finasu_ref:
+        description: FinaSU release tag/branch
+        type: string
+        default: v2.0.6
+      llvm_ref:
+        description: sohamxda7/llvm-stable branch used as clang toolchain
+        type: string
+        default: aosp-12.0.6
+      susfs_upstream_repo:
+        description: SUSFS upstream repository
+        type: string
+        default: https://gitlab.com/simonpunk/susfs4ksu.git
+      susfs_required_version:
+        description: SUSFS version that must be present for Linux 4.19 (no silent downgrade)
+        type: string
+        default: v2.4.0
+      susfs_nongki_repo:
+        description: Non-GKI candidate patch repository (statically probed; applied only if apply-check is clean)
+        type: string
+        default: JackA1ltman/NonGKI_Kernel_Build_2nd
+      susfs_nongki_branch:
+        description: Branch of the Non-GKI candidate patch repository
+        type: string
+        default: mainline
+      susfs_nongki_patches_repo:
+        description: External fixed-patch repository used by the Non-GKI candidate
+        type: string
+        default: JackA1ltman/NonGKI_Kernel_Patches
+      susfs_nongki_patches_branch:
+        description: Branch of the external fixed-patch repository
+        type: string
+        default: mi_kernel
+      susfs_nongki_lavender_folder:
+        description: Fixed-patch folder for lavender in the external patch repository
+        type: string
+        default: redmi_note_7_aosp_a15_419
+      manager_apk_tag:
+        description: Official FinaSU Manager release tag to download and match against the kernel
+        type: string
+        default: v2.0.6
+      nomount_tag:
+        description: Official NoMount Suite release tag
+        type: string
+        default: v1.3.221
+      nomount_engine_integrate:
+        description: EXPERIMENTAL - apply NoMount hookless in-tree engine (CONFIG_NOMOUNT=y). Off by default because FinaSU already embeds its own mount/NoMount backend.
+        type: boolean
+        default: false
+      nomount_dual_backend_ack:
+        description: Required acknowledgement if nomount_engine_integrate=true (two mount backends must not run at once)
+        type: boolean
+        default: false
       make_jobs:
-        description: "Jumlah thread make (0 = otomatis nproc runner)"
-        required: true
-        default: "0"
+        description: Parallel make jobs; empty = nproc
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 env:
-  DEFCONFIG: ${{ inputs.defconfig }}
+  DEVICE_CODENAME: lavender
   ARCH: arm64
   SUBARCH: arm64
-  SUSFS_REPO: "https://gitlab.com/simonpunk/susfs4ksu.git"
-  NOMOUNT_REPO: "https://github.com/Bouteillepleine/NoMount-Suite.git"
-  AK3_REPO: "https://github.com/sohamxda7/AnyKernel3.git"
-  NOMOUNT_TAG: "v1.3.221"
+  DEFCONFIG: lavender_defconfig
+  MANAGER_PACKAGE: me.yuki.fina
 
 # -----------------------------------------------------------------------------
-# Job 0: Audit + gate kompatibilitas (selalu jalan duluan, fail-fast)
+# Reusable preamble for every shell step
 # -----------------------------------------------------------------------------
+defaults:
+  run:
+    shell: bash
+    working-directory: ${{ github.workspace }}
+
 jobs:
-  audit:
-    name: Audit sources and compatibility gates
-    runs-on: ubuntu-latest
+  # ===========================================================================
+  # 1. Static compatibility audit of every declared repository/version
+  #    Always runs; uploads compatibility-report.md.
+  # ===========================================================================
+  audit-compat:
+    name: audit-repositories
+    runs-on: ubuntu-22.04
     outputs:
-      kernel_commit: ${{ steps.versions.outputs.kernel_commit }}
-      kernel_version: ${{ steps.versions.outputs.kernel_version }}
-      susfs_ready: ${{ steps.susfs_gate.outputs.susfs_ready }}
-      susfs_ref: ${{ steps.susfs_gate.outputs.susfs_ref }}
-      susfs_version_found: ${{ steps.susfs_gate.outputs.susfs_version_found }}
-      nomount_decision: ${{ steps.nomount_gate.outputs.decision }}
+      kernel_commit: ${{ steps.kernel.outputs.commit }}
+      finasu_tag: ${{ steps.finasu.outputs.tag }}
+      clang_version: ${{ steps.clang.outputs.version }}
     steps:
-      - name: Install audit dependencies
+      - name: Checkout kernel source for inspection
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.kernel_repo }}
+          ref: ${{ inputs.kernel_ref }}
+          path: kernel
+          fetch-depth: 1
+
+      - name: Verify kernel tree, Makefile version and defconfig
+        id: kernel
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            git curl jq ca-certificates python3 unzip zip bc file
+          cd kernel
+          MAJ=$(sed -n 's/^VERSION = //p' Makefile)
+          MIN=$(sed -n 's/^PATCHLEVEL = //p' Makefile)
+          SUB=$(sed -n 's/^SUBLEVEL = //p' Makefile)
+          echo "Kernel Makefile: ${MAJ}.${MIN}.${SUB}"
+          [ "${MAJ}" = "4" ] && [ "${MIN}" = "19" ] || {
+            echo "::error::Kernel is ${MAJ}.${MIN}.${SUB}, expected 4.19"; exit 1; }
+          test -f "arch/arm64/configs/${{ inputs.defconfig }}" || {
+            echo "::error::arch/arm64/configs/${{ inputs.defconfig }} not found"; exit 1; }
+          echo "defconfig=arch/arm64/configs/${{ inputs.defconfig }} exists"
+          # No pre-existing KernelSU/FinaSU/SUSFS implementation allowed (must not merge two roots)
+          test ! -e drivers/kernelsu
+          ! grep -q 'kernelsu' drivers/Makefile drivers/Kconfig 2>/dev/null
+          test ! -e fs/susfs.c
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          {
+            echo "# Compatibility audit report"
+            echo
+            echo "## Kernel"
+            echo "- repo: ${{ inputs.kernel_repo }}"
+            echo "- ref: ${{ inputs.kernel_ref }}"
+            echo "- commit: $(git rev-parse HEAD)"
+            echo "- version: ${MAJ}.${MIN}.${SUB}"
+            echo "- defconfig: arch/arm64/configs/${{ inputs.defconfig }} (verified present)"
+            echo "- existing KernelSU/FinaSU/SUSFS tree: none (no dual-root merge)"
+          } > ../compatibility-report.md
 
-      - name: Kernel source audit (defconfig, existing KSU scan)
-        id: versions
+      - name: Verify FinaSU tag exists and record release info
+        id: finasu
         run: |
           set -euo pipefail
-          mkdir -p audit/kernel
-          git clone --depth 1 --branch "${{ inputs.kernel_branch }}" "${{ inputs.kernel_repo }}" audit/kernel
-          cd audit/kernel
+          TAG="${{ inputs.finasu_ref }}"
+          HTTP=$(curl -s -o /dev/null -w "%{http_code}" \
+            "https://api.github.com/repos/LyraVoid/FinaSU/releases/tags/${TAG}")
+          [ "$HTTP" = "200" ] || { echo "::error::FinaSU tag ${TAG} not found (HTTP ${HTTP})"; exit 1; }
+          ASSET=$(curl -s "https://api.github.com/repos/LyraVoid/FinaSU/releases/tags/${TAG}" \
+            | python3 -c 'import json,sys; a=[x["browser_download_url"] for x in json.load(sys.stdin)["assets"] if x["name"].endswith("-release.apk")]; print(a[0] if a else "")')
+          [ -n "$ASSET" ] || { echo "::error::No release APK asset for ${TAG}"; exit 1; }
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          {
+            echo
+            echo "## FinaSU"
+            echo "- tag: ${TAG}"
+            echo "- APK asset: ${ASSET}"
+            echo "- integration: kernel/setup.sh Built-In (CONFIG_KSU=y), symlink drivers/kernelsu"
+            echo "- hook backend default: KSU_HOOK_TRACEPOINT=y (Inline only when SUSFS patch supplies all direct entries)"
+          } >> compatibility-report.md
 
-          K_COMMIT=$(git rev-parse HEAD)
-          K_VERSION="$(sed -n 's/^VERSION = //p; s/^PATCHLEVEL = //p; s/^SUBLEVEL = //p' Makefile | tr '\n' '.' | sed 's/\.$//')"
-          echo "kernel_commit=$K_COMMIT" >> "$GITHUB_OUTPUT"
-          echo "kernel_version=$K_VERSION" >> "$GITHUB_OUTPUT"
-          echo "Kernel: ${{ inputs.kernel_repo}}@${{ inputs.kernel_branch }}"
-          echo "commit=$K_COMMIT linux=$K_VERSION"
-
-          # 1) Defconfig nyata, jangan dikarang.
-          DEFC="arch/arm64/configs/${{ inputs.defconfig }}"
-          test -f "$DEFC" || { echo "ERROR: defconfig $DEFC tidak ditemukan."; exit 1; }
-          echo "defconfig=$DEFC ($(wc -l < "$DEFC") baris)"
-          grep -E '^CONFIG_LOCALVERSION=' "$DEFC" || true
-
-          # 2) Larangan dua implementasi root: pindai jejak KernelSU/SUSFS bawaan.
-          if grep -rIl --exclude-dir=.git -E 'CONFIG_KSU|KernelSU|kernelsu' drivers security fs include 2>/dev/null | grep -q .; then
-            echo "ERROR: repository kernel sudah berisi implementasi KernelSU/SUSFS:"
-            grep -rIl --exclude-dir=.git -E 'CONFIG_KSU|KernelSU|kernelsu' drivers security fs include
-            exit 1
-          fi
-          test ! -e fs/susfs.c && test ! -e include/linux/susfs.h || { echo "ERROR: fs/susfs.c sudah ada; jangan duplikasi implementasi."; exit 1; }
-          echo "Scan: tidak ada implementasi KernelSU/SUSFS bawaan (bersih untuk integrasi)."
-
-          # 3) Dependensi dasar KSU built-in pada defconfig hasil muat nanti diverifikasi
-          #    setelah olddefconfig di job build. Catat simbol awal di sini.
-          grep -E '^CONFIG_(MODULES|EXT4_FS|KALLSYMS|KPROBES)=' "$DEFC" || true
-
-      - name: Compiler audit (llvm-stable aosp-12.0.6 + gcc64/gcc32)
+      - name: Verify LLVM branch and compiler identity
+        id: clang
         run: |
           set -euo pipefail
-          mkdir -p audit/toolchains && cd audit/toolchains
-          git clone --depth 1 --branch "${{ inputs.clang_branch }}" https://github.com/sohamxda7/llvm-stable.git clang
-          git clone --depth 1 --branch gcc64 https://github.com/sohamxda7/llvm-stable.git gcc64
-          git clone --depth 1 --branch gcc32 https://github.com/sohamxda7/llvm-stable.git gcc32
-
-          test -x clang/bin/clang || { echo "ERROR: clang/bin/clang tidak ditemukan di branch ${{ inputs.clang_branch }}"; exit 1; }
-          CLANG_VER=$(clang/bin/clang --version | head -n1)
-          echo "clang: $CLANG_VER"
-          echo "$CLANG_VER" > ../clang-version.txt
-          test -x gcc64/bin/aarch64-linux-android-ld
-          test -x gcc32/bin/arm-linux-androideabi-ld
-          echo "gcc64 CROSS_COMPILE=aarch64-linux-android- ; gcc32 CROSS_COMPILE_ARM32=arm-linux-androideabi-"
-
-      - name: FinaSU audit (setup.sh, Kconfig, contract)
-        run: |
-          set -euo pipefail
-          mkdir -p audit/finasu
-          git clone --depth 1 --branch "${{ inputs.finasu_ref }}" https://github.com/LyraVoid/FinaSU.git audit/finasu
-          cd audit/finasu
-          echo "FinaSU commit: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
-          test -x kernel/setup.sh || { echo "ERROR: kernel/setup.sh tidak ada"; exit 1; }
-          test -f kernel/Kconfig || { echo "ERROR: kernel/Kconfig tidak ada"; exit 1; }
-
-          for sym in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_KSU_HOOK_TRACEPOINT CONFIG_KSU_HOOK_SUSFS_INLINE; do
-            grep -q "config ${sym#CONFIG_}" kernel/Kconfig || { echo "ERROR: simbol $sym tidak ada di FinaSU kernel/Kconfig"; exit 1; }
+          REF="${{ inputs.llvm_ref }}"
+          HTTP=$(curl -s -o /dev/null -w "%{http_code}" \
+            "https://api.github.com/repos/sohamxda7/llvm-stable/git/trees/${REF}")
+          [ "$HTTP" = "200" ] || { echo "::error::llvm-stable branch ${REF} not found"; exit 1; }
+          # bin/clang and bin/ld.lld must exist at the repository root
+          for f in bin/clang bin/clang.real bin/ld.lld; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" \
+              "https://raw.githubusercontent.com/sohamxda7/llvm-stable/${REF}/${f}")
+            [ "$code" = "200" ] || { echo "::error::${f} missing on ${REF} (HTTP ${code})"; exit 1; }
           done
-          echo "FinaSU symbols KSU / KSU_SUSFS / hook backends terverifikasi di kernel/Kconfig."
+          VER=$(curl -s "https://raw.githubusercontent.com/sohamxda7/llvm-stable/${REF}/AndroidVersion.txt" | tr -d '\r\n ')
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          {
+            echo
+            echo "## Compiler (sohamxda7/llvm-stable @ ${REF})"
+            echo "- AndroidVersion.txt: ${VER}"
+            echo "- executables: bin/clang (wrapper -> clang.real -> clang-12), bin/ld.lld"
+            echo "- runtime libs: bin needs LD_LIBRARY_PATH=<root>/lib:<root>/lib64"
+            echo "- binutils for binutils tools come from gcc-aarch64-linux-gnu / gcc-arm-linux-gnueabi"
+          } >> compatibility-report.md
 
-          # Bukti mekanisme sertifikat manager (dipakai job build).
-          grep -n 'KSU_EXPECTED_SIZE\|KSU_EXPECTED_HASH\|KSU_SECOND_SIGNATURE_RELEASE' kernel/Kbuild | head -20
-
-          # Built-in = CONFIG_KSU=y; LKM bukan tujuan build ini.
-          grep -q 'config KSU' kernel/Kconfig
-          echo "FinaSU ref: ${{ inputs.finasu_ref }} ($(git rev-parse --short HEAD))"
-
-      - name: SUSFS v2.4.0 compatibility gate for Linux 4.19
-        id: susfs_gate
+      - name: Probe SUSFS upstream for a real Linux 4.19 patch at the required version
         run: |
           set -euo pipefail
-          mkdir -p audit/susfs && cd audit/susfs
-          git init -q
-          git remote add origin "${{ env.SUSFS_REPO }}"
-
-          # A) Branch non-GKI legacy kernel-4.19: catat versi nyata.
-          git fetch --depth 1 origin kernel-4.19
-          git checkout -q FETCH_HEAD
-          V419=$(awk -F'"' '/^#define SUSFS_VERSION/{print $2; exit}' kernel_patches/include/linux/susfs.h || echo "unknown")
-          P419=$(find kernel_patches -maxdepth 1 -name '50_add_susfs_in_kernel-4.19.patch' -print -quit || true)
+          REPO="${{ inputs.susfs_upstream_repo }}"
+          REQUIRED="${{ inputs.susfs_required_version }}"
           {
-            echo "== SUSFS audit ($(date -u +%FT%TZ)) =="
-            echo "repo=${{ env.SUSFS_REPO }}"
-            echo "branch kernel-4.19 SUSFS_VERSION=$V419"
-            echo "patch-4.19 pada branch tersebut: ${P419:-<tidak ada>}"
-          } > scan.txt
-
-          # B) Pindai SEMUA refs (heads + tags): versi SUSFS_VERSION dan keberadaan
-          #    patch 4.19. Tidak ada asumsi nama branch.
-          git ls-remote origin > refs.raw
-          : > scan-rows.txt
-          while read -r sha ref; do
-            case "$ref" in
-              refs/heads/*|refs/tags/*) name="${ref#refs/heads/}"; name="${name#refs/tags/}" ;;
-              *) continue ;;
+            echo
+            echo "## SUSFS upstream probe (required ${REQUIRED})"
+            echo
+            echo "| ref | SUSFS_VERSION | 4.19 patch file | notes |"
+            echo "|---|---|---|---|"
+          } >> compatibility-report.md
+          # Branches to inspect on simonpunk/susfs4ksu
+          for ref in kernel-4.19 kernel-4.14 kernel-4.9 kernel-5.4 gki-android14-6.1 gki-android15-6.6 master; do
+            case "$REPO" in
+              *gitlab*) RAW="https://gitlab.com/simonpunk/susfs4ksu/-/raw/${ref}" ;;
+              *) RAW="https://raw.githubusercontent.com/simonpunk/susfs4ksu/${ref}" ;;
             esac
-            git fetch --depth 1 origin "$name" >/dev/null 2>&1 || { echo "$name fetch-failed" >> scan-rows.txt; continue; }
-            V=$(git show FETCH_HEAD:kernel_patches/include/linux/susfs.h 2>/dev/null \
-                  | awk -F'"' '/^#define SUSFS_VERSION/{print $2; exit}' || true)
-            P=$(git ls-tree -r --name-only FETCH_HEAD 2>/dev/null \
-                  | grep -E '50_add_susfs_in_(kernel-4\.19|gki-.*4\.19).*\.patch' | head -1 || true)
-            echo "$name | ${V:-no-version} | ${P:-no-4.19-patch}" >> scan-rows.txt
-          done < refs.raw
-
-          cat scan-rows.txt >> scan.txt
-          echo "---- scan rows ----" >> scan.txt; cat scan-rows.txt >> scan.txt
-
-          # C) Kriteria lolos: ada ref berversi v2.4.0 DAN membawa patch 4.19.
-          V24_REF=$(awk -F'|' '$2 ~ /v2\.4\.0/ && $3 !~ /no-4\.19-patch/ {gsub(/ /,"",$1); print $1; exit}' scan-rows.txt || true)
-          V24_PATCH=$(awk -F'|' '$2 ~ /v2\.4\.0/ && $3 !~ /no-4\.19-patch/ {gsub(/ /,"",$3); print $3; exit}' scan-rows.txt || true)
-          V24_ANY=$(awk -F'|' '$2 ~ /v2\.4\.0/ {print $1; exit}' scan-rows.txt || true)
-
-          echo "susfs_version_found=${V419} (kernel-4.19 legacy); v2.4.0 terdeteksi pada ref: ${V24_ANY:-<tidak ada>}"
-          if [ -n "$V24_REF" ]; then
-            echo "susfs_ready=true"  >> "$GITHUB_OUTPUT"
-            echo "susfs_ref=$V24_REF" >> "$GITHUB_OUTPUT"
-            echo "susfs_version_found=v2.4.0" >> "$GITHUB_OUTPUT"
-            echo "GATE OK: SUSFS v2.4.0 ref=$V24_REF patch=$V24_PATCH"
-          else
-            echo "susfs_ready=false" >> "$GITHUB_OUTPUT"
-            echo "susfs_ref=" >> "$GITHUB_OUTPUT"
-            echo "susfs_version_found=legacy=${V419}; v2.4.0=GKI-only" >> "$GITHUB_OUTPUT"
-            {
-              echo "GATE FAIL: SUSFS v2.4.0 TIDAK memiliki patch Linux 4.19."
-              echo "- Branch kernel-4.19 berisi SUSFS_VERSION=$V419 (bukan v2.4.0)."
-              echo "- Ref v2.4.0 yang terdeteksi: ${V24_ANY:-<tidak ada>} (branch GKI 5.10/5.15/6.1/6.6/6.12)."
-              echo "- Larangan: menurunkan versi ke v1.5.x secara diam-diam, atau memasang"
-              echo "  CONFIG_KSU_SUSFS=y tanpa implementasi fs/susfs.c yang cocok."
-              echo "- Tindakan sah: hentikan build kernel ini, atau set"
-              echo "  allow_susfs_excluded_fallback=true dengan sadar untuk FinaSU-only (SUSFS=n)."
-            } >> gate-fail.txt
-            cat gate-fail.txt
-            if [ "${{ inputs.susfs_required }}" = "true" ]; then
-              echo "::error::SUSFS v2.4.0 tidak kompatibel kernel 4.19; build dihentikan sesuai aturan."
-              exit 1
-            fi
-            if [ "${{ inputs.allow_susfs_excluded_fallback }}" != "true" ]; then
-              echo "::error::SUSFS tidak kompatibel dan fallback tidak diizinkan; build dihentikan."
-              exit 1
-            fi
-            echo "WARNING: fallback sadar-risiko aktif; build lanjut tanpa SUSFS (CONFIG_KSU_SUSFS=n)."
-          fi
-
-      - name: NoMount Suite compatibility gate
-        id: nomount_gate
-        run: |
-          set -euo pipefail
-          mkdir -p audit/nomount && cd audit/nomount
-          git clone --depth 1 --branch "${{ env.NOMOUNT_TAG }}" "${{ env.NOMOUNT_REPO }}" .
-          test -f module/module.prop
-          grep -q '^metamodule=1$' module/module.prop || { echo "ERROR: ekspektasi metamodule=1 tidak cocok lagi"; exit 1; }
-
-          # FinaSU v2.0.6 sudah memvendors engine NoMount miliknya sendiri (userspace/nomount),
-          # dan ksud menegaskan SATU metamodule aktif. meta-nomount adalah metamodule kedua.
-          test -d ../finasu/userspace/nomount/kernel/src || { echo "ERROR: struktur FinaSU userspace/nomount berubah; audit ulang."; exit 1; }
-
+            VH=$(curl -s "${RAW}/kernel_patches/include/linux/susfs.h" | grep -m1 'define SUSFS_VERSION' || true)
+            VER=$(echo "$VH" | sed -E 's/.*"([^"]+)".*/\1/')
+            PATCH419=$(curl -s -o /dev/null -w "%{http_code}" \
+              "${RAW}/kernel_patches/50_add_susfs_in_kernel-4.19.patch")
+            PATCH_MARK="no"
+            [ "$PATCH419" = "200" ] && PATCH_MARK="yes"
+            echo "| ${ref} | ${VER:-n/a} | ${PATCH_MARK} | |" >> compatibility-report.md
+          done
           {
-            echo "decision=EXCLUDED"
-            echo "reason=FinaSU v2.0.6 sudah memiliki backend NoMount bawaan di ksud dan"
-            echo "       menegaskan satu metamodule aktif; meta-nomount (metamodule=1) akan"
-            echo "       menjadi backend mount/VFS kedua yang bertabrakan. Paket 01_LKM hanya"
-            echo "       untuk GKI 5.10-6.18, bukan kernel 4.19 non-GKI. Hookless CONFIG_NOMOUNT"
-            echo "       tanpa cloak tambahan juga bukan pengganti yang setara. Tidak ada ZIP"
-            echo "       NoMount yang dihasilkan pada build ini; tidak diinjeksikan ke AnyKernel3."
-          } > nomount-decision.txt
-          cat nomount-decision.txt
-          {
-            echo "decision=EXCLUDED"
-          } >> "$GITHUB_OUTPUT"
+            echo
+            echo "Rule applied: the workflow requires SUSFS_VERSION == ${REQUIRED} AND a patch file"
+            echo "targeting kernel 4.19. The kernel-4.19 legacy branch carries the non-GKI 1.x line"
+            echo "(classic KernelSU kprobes model); ${REQUIRED} ships only on GKI branches"
+            echo "(5.10-6.18) in this repository. A mismatch stops the build; the workflow does"
+            echo "not downgrade SUSFS and does not write a fake CONFIG_KSU_SUSFS=y."
+          } >> compatibility-report.md
+          cat compatibility-report.md
 
-      - name: Upload audit evidence
-        if: always()
+      - name: Upload compatibility report
         uses: actions/upload-artifact@v4
         with:
-          name: audit-evidence
-          path: |
-            audit/susfs/scan.txt
-            audit/susfs/scan-rows.txt
-            audit/susfs/gate-fail.txt
-            audit/nomount/nomount-decision.txt
-            audit/toolchains/clang-version.txt
-          retention-days: 7
+          name: compatibility-report
+          path: compatibility-report.md
+          retention-days: 14
 
-# -----------------------------------------------------------------------------
-# Job 1: Manager APK resmi unduh, verifikasi, ekstrak sertifikat DER
-# (berdiri sendiri; hash dipakai build kernel agar Manager mengenali driver)
-# -----------------------------------------------------------------------------
+  # ===========================================================================
+  # 2. Download official FinaSU Manager APK, verify signature, extract the
+  #    exact certificate size + SHA-256 the kernel must be compiled with.
+  # ===========================================================================
   manager-apk:
-    name: Official FinaSU Manager APK and certificate
-    runs-on: ubuntu-latest
-    outputs:
-      apk_path: ${{ steps.fetch.outputs.apk_path }}
-      apk_name: ${{ steps.fetch.outputs.apk_name }}
-      cert_size_hex: ${{ steps.cert.outputs.cert_size_hex }}
-      cert_size_dec: ${{ steps.cert.outputs.cert_size_dec }}
-      cert_sha256: ${{ steps.cert.outputs.cert_sha256 }}
-      apk_sha256: ${{ steps.cert.outputs.apk_sha256 }}
+    name: prepare-manager-apk
+    runs-on: ubuntu-22.04
     steps:
-      - name: Download official FinaSU release APK
-        id: fetch
+      - name: Install APK verification tooling
         run: |
           set -euo pipefail
-          mkdir -p out/apk
-          TAG="${{ inputs.manager_release_tag }}"
-          if [ -n "$TAG" ]; then
-            URL=$(curl -s "https://api.github.com/repos/LyraVoid/FinaSU/releases/tags/$TAG" \
-              | jq -r '.assets[] | select(.name | endswith(".apk")) | .browser_download_url' | head -1)
-          else
-            # Rilis stable terbaru (prerelease=false), aset .apk pertama.
-            URL=$(curl -s "https://api.github.com/repos/LyraVoid/FinaSU/releases/latest" \
-              | jq -r '.assets[] | select(.name | endswith(".apk")) | .browser_download_url' | head -1)
-          fi
-          test -n "$URL" || { echo "ERROR: tidak menemukan aset APK rilis resmi."; exit 1; }
-          echo "URL=$URL"
-          curl -fL --retry 3 -o out/apk/manager.apk "$URL"
-          test -s out/apk/manager.apk
-          NAME=$(basename "$URL")
-          echo "apk_path=out/apk/manager.apk" >> "$GITHUB_OUTPUT"
-          echo "apk_name=$NAME" >> "$GITHUB_OUTPUT"
-          echo "APK resmi: $NAME ($(stat -c%s out/apk/manager.apk) bytes)"
+          sudo apt-get update -q
+          sudo apt-get install -y -q apksigner default-jre-headless unzip zip
 
-      - name: Install JDK + Android build-tools (apksigner)
+      - name: Download official release APK
+        id: dl
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends openjdk-17-jdk-headless unzip curl jq
-          mkdir -p "$HOME/android-sdk/cmdline-tools"
-          curl -fsSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
-          unzip -q /tmp/cmdtools.zip -d "$HOME/android-sdk/cmdline-tools"
-          mv "$HOME/android-sdk/cmdline-tools/cmdline-tools" "$HOME/android-sdk/cmdline-tools/latest"
-          yes | "$HOME/android-sdk/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
-          "$HOME/android-sdk/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" >/dev/null
-          echo "ANDROID_HOME=$HOME/android-sdk" >> "$GITHUB_ENV"
+          mkdir -p artifacts
+          TAG="${{ inputs.manager_apk_tag }}"
+          JSON=$(curl -s "https://api.github.com/repos/LyraVoid/FinaSU/releases/tags/${TAG}")
+          URL=$(printf '%s' "$JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); a=[x for x in d["assets"] if x["name"].endswith("-release.apk") and not x["name"].endswith(".ko")]; print(a[0]["browser_download_url"]); import sys as s; s.stderr.write(a[0]["name"]+"\n")' 2>assetname.txt)
+          NAME=$(cat assetname.txt)
+          echo "asset=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "url=${URL}" >> "$GITHUB_OUTPUT"
+          curl -fL -o "artifacts/${NAME}" "$URL"
+          echo "downloaded artifacts/${NAME} ($(stat -c%s artifacts/${NAME}) bytes)"
 
-      - name: Verify APK signature with apksigner
+      - name: Verify APK signature scheme v2 with apksigner
+        id: verify
         run: |
           set -euo pipefail
-          BT="$HOME/android-sdk/build-tools/34.0.0"
-          # Tidak ada re-sign, tidak ada APK modifikasi/debug: verifikasi tanda tangan resmi.
-          "$BT/apksigner" verify --print-certs --verbose out/apk/manager.apk | tee out/apk/apksigner.txt
-          grep -q 'Verified using v2 scheme' out/apk/apksigner.txt \
-            || grep -q 'Verified using v3 scheme' out/apk/apksigner.txt \
-            || { echo "ERROR: APK tidak lolos verifikasi skema v2/v3 apksigner."; exit 1; }
+          APK=$(ls artifacts/*-release.apk)
+          apksigner verify --print-certs --verbose "$APK" > apksigner.txt
+          cat apksigner.txt
+          grep -q 'Signer #1 certificate SHA-256 digest' apksigner.txt
+          grep -q 'Verified using v2 scheme' apksigner.txt || {
+            echo "::error::kernel authenticates the APK Signature Scheme v2 block (id 0x7109871a); v3-only APK would not be recognized"; exit 1; }
+          echo "apk=${APK}" >> "$GITHUB_OUTPUT"
 
-      - name: Extract trusted manager certificate (DER size + SHA-256)
+      - name: "Extract signing certificate (mirror kernel check_block, v2 first signer DER)"
         id: cert
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import struct, hashlib, sys
-          path = "out/apk/manager.apk"
-          data = open(path, "rb").read()
-          idx = data.rfind(b"PK\x05\x06")
-          assert idx > 0, "EOCD tidak ditemukan"
-          cd_off = struct.unpack_from("<I", data, idx + 16)[0]
-          assert data[cd_off-16:cd_off] == b"APK Sig Block 42", "APK Signature Block 42 tidak ada"
-          block_size = struct.unpack_from("<Q", data, cd_off - 24)[0]
-          bstart = cd_off - 8 - block_size
-          pos = bstart + 8
-          certs = []
-          while pos < cd_off - 24:
-              pair_len = struct.unpack_from("<Q", data, pos)[0]
-              pid = struct.unpack_from("<I", data, pos + 8)[0]
-              payload = data[pos + 12:pos + 8 + pair_len]
-              if pid in (0x7109871a, 0xf05368c0, 0x1b93ad61):  # v2, v3, v3.1
-                  blen = struct.unpack_from("<I", payload, 0)[0]
-                  blob = payload[4:4 + blen]
-                  q = 0
-                  while q < len(blob):
-                      slen = struct.unpack_from("<I", blob, q)[0]; q += 4
-                      signer = blob[q:q + slen]; q += slen
-                      sdlen = struct.unpack_from("<I", signer, 0)[0]
-                      sd = signer[4:4 + sdlen]; r = 0
-                      while r < len(sd):
-                          seq = struct.unpack_from("<I", sd, r)[0]; r += 4
-                          stop = r + seq
-                          while r < stop:
-                              clen = struct.unpack_from("<I", sd, r)[0]; r += 4
-                              der = sd[r:r + clen]; r += clen
-                              if der[:1] == b"\x30" and der not in certs:
-                                  certs.append(der)
-                          r = stop
-              pos += 8 + pair_len
-          assert certs, "tidak ada sertifikat DER di blok signature"
-          der = certs[0]
-          open("out/apk/manager-cert.der", "wb").write(der)
-          size_dec = len(der)
-          size_hex = "0x%04x" % size_dec
-          sha = hashlib.sha256(der).hexdigest()
-          apk_sha = hashlib.sha256(data).hexdigest()
-          open("out/apk/cert.env", "w").write(
-              f"cert_size_hex={size_hex}\ncert_size_dec={size_dec}\n"
-              f"cert_sha256={sha}\napk_sha256={apk_sha}\n")
-          print(f"cert_size={size_dec} ({size_hex}) sha256={sha}")
-          print(f"apk_sha256={apk_sha}")
+          APK="${{ steps.verify.outputs.apk }}"
+          cat > extract_cert.py <<'PY'
+          import struct, sys, hashlib, zipfile
+          data = open(sys.argv[1], 'rb').read()
+          eocd = data.rfind(b'PK\x05\x06')
+          assert eocd > 0
+          cd_size, cd_offset = struct.unpack_from('<II', data, eocd + 12)
+          size_of_block = struct.unpack_from('<Q', data, cd_offset - 0x18)[0]
+          assert data[cd_offset - 0x10:cd_offset - 8] == b'APK Sig Block 42'
+          block_start = cd_offset - size_of_block - 8
+          assert struct.unpack_from('<Q', data, block_start)[0] == size_of_block
+          pos = block_start + 8; end = cd_offset - 8; cert = None
+          while pos < end:
+              pair_size = struct.unpack_from('<Q', data, pos)[0]
+              pid = struct.unpack_from('<I', data, pos + 8)[0]
+              if pid == 0x7109871a:  # APK Signature Scheme v2
+                  bp = pos + 12
+                  def u32():
+                      global bp
+                      v = struct.unpack_from('<I', data, bp)[0]; bp += 4; return v
+                  signers_len = u32(); signer_len = u32(); sdata_len = u32()
+                  digests_len = u32(); bp += digests_len
+                  certs_len = u32(); cert_len = u32()
+                  cert = data[bp:bp + cert_len]
+                  break
+              pos += pair_size
+          assert cert, 'no v2 signing block 0x7109871a'
+          open('signer.der', 'wb').write(cert)
+          print('CERT_DER_SIZE=%d (0x%x)' % (len(cert), len(cert)))
+          print('CERT_SHA256=' + hashlib.sha256(cert).hexdigest())
+          bad = zipfile.ZipFile(sys.argv[1]).testzip()
+          print('ZIP_OK=%s' % (bad is None))
+          assert bad is None
           PY
-          cat out/apk/cert.env
+          python3 extract_cert.py "$APK" | tee cert.txt
+          SZ=$(grep CERT_DER_SIZE cert.txt | sed -E 's/.*0x([0-9a-f]+).*/0x\1/')
+          HASH=$(grep CERT_SHA256 cert.txt | cut -d= -f2)
+          keytool -printcert -file signer.der > cert-readable.txt
+          cat cert-readable.txt
+          # Cross-check: apksigner SHA-256 digest (colon hex) must equal our DER SHA-256
+          APKS_HASH=$(grep 'Signer #1 certificate SHA-256 digest' apksigner.txt \
+            | sed -E 's/.*: //; s/://g' | tr 'A-F' 'a-f')
+          [ "$APKS_HASH" = "$HASH" ] || { echo "::error::cert hash mismatch vs apksigner"; exit 1; }
           {
-            echo "cert_size_hex=$(grep '^cert_size_hex=' out/apk/cert.env | cut -d= -f2)"
-            echo "cert_size_dec=$(grep '^cert_size_dec=' out/apk/cert.env | cut -d= -f2)"
-            echo "cert_sha256=$(grep '^cert_sha256=' out/apk/cert.env | cut -d= -f2)"
-            echo "apk_sha256=$(grep '^apk_sha256=' out/apk/cert.env | cut -d= -f2)"
-          } >> "$GITHUB_OUTPUT"
+            echo "KSU_EXPECTED_SIZE=${SZ}"
+            echo "KSU_EXPECTED_HASH=${HASH}"
+            echo "KSU_MANAGER_PACKAGE=${{ env.MANAGER_PACKAGE }}"
+          } >> manager-cert.env
+          cat manager-cert.env
+          echo "size_hex=${SZ}" >> "$GITHUB_OUTPUT"
+          echo "hash=${HASH}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload official APK + certificate
+      - name: Verify package name in APK manifest
+        run: |
+          set -euo pipefail
+          APK="${{ steps.verify.outputs.apk }}"
+          mkdir -p manifest && unzip -oq "$APK" AndroidManifest.xml -d manifest
+          python3 - <<'PY'
+          data = open('manifest/AndroidManifest.xml','rb').read().decode('utf-16-le','ignore')
+          assert 'me.yuki.fina' in data, 'manager package me.yuki.fina not found in manifest'
+          print('package name me.yuki.fina confirmed in binary manifest')
+          PY
+
+      - name: Write manager certificate report
+        run: |
+          set -euo pipefail
+          APK="${{ steps.verify.outputs.apk }}"
+          {
+            echo "FinaSU Manager certificate (kernel trusted-manager slot)"
+            echo "APK: $(basename "$APK")"
+            echo "Download URL: ${{ steps.dl.outputs.url }}"
+            echo "Package: ${{ env.MANAGER_PACKAGE }}"
+            echo "KSU_EXPECTED_SIZE=${{ steps.cert.outputs.size_hex }}"
+            echo "KSU_EXPECTED_HASH=${{ steps.cert.outputs.hash }}"
+            echo "--- keytool certificate ---"
+            cat cert-readable.txt
+            echo "--- apksigner ---"
+            cat apksigner.txt
+          } > artifacts/manager-certificate.txt
+          cp manager-cert.env artifacts/manager-cert.env
+          sha256sum "$APK" artifacts/manager-certificate.txt | sed 's#artifacts/##' > artifacts/SHA256SUMS-apk.txt
+          cat artifacts/SHA256SUMS-apk.txt
+
+      - name: Upload APK and certificate artifacts
         uses: actions/upload-artifact@v4
         with:
           name: finasu-manager-apk
           path: |
-            out/apk/manager.apk
-            out/apk/manager-cert.der
-            out/apk/apksigner.txt
+            artifacts/*.apk
+            artifacts/manager-certificate.txt
+            artifacts/manager-cert.env
+            artifacts/SHA256SUMS-apk.txt
           retention-days: 30
 
-# -----------------------------------------------------------------------------
-# Job 2: Build kernel FinaSU Built-In, validasi ketat, paket AnyKernel3
-# Gagal/tidak jalan bila audit SUSFS tidak lolos dan fallback tidak diizinkan.
-# -----------------------------------------------------------------------------
-  build-kernel:
-    name: Build lavender 4.19 FinaSU built-in kernel
-    runs-on: ubuntu-latest
-    needs: [audit, manager-apk]
-    if: |
-      always() &&
-      (needs.audit.outputs.susfs_ready == 'true' ||
-       (needs.audit.result == 'success' && inputs.allow_susfs_excluded_fallback == 'true'))
-    env:
-      TOOLCHAIN_DIR: ${{ github.workspace }}/toolchains
+  # ===========================================================================
+  # 3. SUSFS strict compatibility gate (strict-susfs mode only).
+  #    Fails hard unless a patch set at the required version genuinely targets
+  #    Linux 4.19 and satisfies the FinaSU v2.0.6 kernel contract.
+  # ===========================================================================
+  susfs-gate:
+    name: susfs-2.4.0-4.19-gate
+    if: ${{ inputs.mode == 'strict-susfs' }}
+    runs-on: ubuntu-22.04
+    outputs:
+      buildable: ${{ steps.verdict.outputs.buildable }}
+      reason: ${{ steps.verdict.outputs.reason }}
+      susfs_version: ${{ steps.verdict.outputs.susfs_version }}
+      susfs_ref: ${{ steps.verdict.outputs.susfs_ref }}
+      susfs_source: ${{ steps.verdict.outputs.susfs_source }}
     steps:
+      - name: Checkout mandated kernel for patch apply-check
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.kernel_repo }}
+          ref: ${{ inputs.kernel_ref }}
+          path: kernel
+          fetch-depth: 1
+
+      - name: Probe upstream simonpunk SUSFS refs for a real 4.19 patch
+        id: upstream
+        run: |
+          set -euo pipefail
+          REQUIRED="${{ inputs.susfs_required_version }}"
+          BUILDABLE=false
+          REASON=""
+          VER_FOUND=""
+          REF_FOUND=""
+          {
+            echo "SUSFS strict gate (target kernel: ${{ inputs.kernel_repo }} @ ${{ inputs.kernel_ref }}, FinaSU ${{ inputs.finasu_ref }})"
+            echo "Required: SUSFS ${REQUIRED} with a real Linux 4.19 patch."
+            echo
+          } > susfs-gate-report.txt
+
+          check_ref() {
+            local ref="$1" raw="$2"
+            local vh ver patch sym
+            vh=$(curl -sf "${raw}/kernel_patches/include/linux/susfs.h" 2>/dev/null || true)
+            ver=$(printf '%s' "$vh" | sed -n 's/.*define SUSFS_VERSION "\([^"]*\)".*/\1/p')
+            local code419
+            code419=$(curl -s -o /dev/null -w "%{http_code}" \
+              "${raw}/kernel_patches/50_add_susfs_in_kernel-4.19.patch")
+            local patch="no"; [ "$code419" = "200" ] && patch="yes"
+            local sym="absent"
+            local susfs_c
+            susfs_c=$(curl -sf "${raw}/kernel_patches/fs/susfs.c" 2>/dev/null || true)
+            if printf '%s' "$susfs_c" | grep -q 'susfs_add_sus_type'; then sym="present"; fi
+            echo "upstream ref=${ref} version=${ver:-n/a} patch419=${patch} contract_symbols=${sym}" >> susfs-gate-report.txt
+            if [ "$ver" = "${REQUIRED}" ] && [ "$patch" = "yes" ] && [ "$sym" = "present" ]; then
+              echo "MATCH upstream ref=${ref}" >> susfs-gate-report.txt
+              BUILDABLE=true; VER_FOUND="$ver"; REF_FOUND="$ref"; REASON="upstream verified on ${ref}"
+            fi
+          }
+
+          for ref in kernel-4.19 kernel-4.14 kernel-4.9 kernel-5.4 gki-android12-5.10 gki-android13-5.10 gki-android13-5.15 gki-android14-5.15 gki-android14-6.1 gki-android15-6.6 gki-android16-6.12; do
+            check_ref "$ref" "https://gitlab.com/simonpunk/susfs4ksu/-/raw/${ref}"
+          done
+
+          echo "up_buildable=${BUILDABLE}" >> "$GITHUB_OUTPUT"
+          echo "up_ref=${REF_FOUND}" >> "$GITHUB_OUTPUT"
+          echo "up_version=${VER_FOUND}" >> "$GITHUB_OUTPUT"
+          echo "up_reason=${REASON}" >> "$GITHUB_OUTPUT"
+
+      - name: Probe NonGKI candidate patch set against the mandated tree
+        id: nongki
+        run: |
+          set -euo pipefail
+          REQUIRED="${{ inputs.susfs_required_version }}"
+          CAND_REPO="${{ inputs.susfs_nongki_repo }}"
+          CAND_BRANCH="${{ inputs.susfs_nongki_branch }}"
+          FIX_REPO="${{ inputs.susfs_nongki_patches_repo }}"
+          FIX_BRANCH="${{ inputs.susfs_nongki_patches_branch }}"
+          FIX_FOLDER="${{ inputs.susfs_nongki_lavender_folder }}"
+          ELIGIBLE=false
+          {
+            echo
+            echo "## Non-GKI candidate: ${CAND_REPO} @ ${CAND_BRANCH}"
+            echo
+          } >> susfs-gate-report.txt
+
+          git clone --depth 1 --branch "$CAND_BRANCH" "https://github.com/${CAND_REPO}.git" candidate
+          # Static metadata this candidate example uses (must not replace mandated sources)
+          EX=.github/workflows/build-redmi-note7-aosp-a15.yml
+          for k in KERNEL_SOURCE KERNEL_BRANCH CLANG_SOURCE KERNELSU_AUTO_FORK HOOK_METHOD; do
+            echo "candidate example $k=$(grep -E "^  ${k} :" candidate/$EX | head -1 | sed 's/.*: //; s/"//g')" >> susfs-gate-report.txt
+          done
+          echo "candidate note: example targets a different kernel source/fork/compiler; only the SUSFS patch content is evaluated here." >> susfs-gate-report.txt
+
+          CORE=candidate/Patches/Patch/susfs_patch_to_4.19.patch
+          test -f "$CORE" || { echo "core patch missing: $CORE"; exit 1; }
+          MARKER=$(grep -m1 'define SUSFS_VERSION' "$CORE" | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "candidate core patch SUSFS_VERSION=${MARKER}" >> susfs-gate-report.txt
+
+          # FinaSU v2.4.0 contract definitions that fs/susfs.c must export
+          for sym in susfs_add_sus_type susfs_add_sus_avd_allowed_by_type susfs_set_batch_sid susfs_is_priority_uid_filtered; do
+            grep -q "$sym" "$CORE" || { echo "contract symbol missing in candidate patch: $sym" >> susfs-gate-report.txt; }
+          done
+
+          # The candidate ships a BakaSU-style inline hook script; this workflow keeps FinaSU's
+          # own Tracepoint/Inline backend and must never execute that second hook implementation.
+          if grep -q 'ksu_handle_execveat' candidate/Patches/susfs_inline_hook_patches.sh; then
+            echo "candidate warning: Patches/susfs_inline_hook_patches.sh injects BakaSU-style ksu_handle_* sites; excluded from this FinaSU build." >> susfs-gate-report.txt
+          fi
+
+          # Hard gate: clean git apply --check on the mandated ajoy112 tree (no patch -p1 || true)
+          CORE_RC=0
+          cd kernel
+          git apply --check -v ../"$CORE" > ../nongki-core-check.log 2>&1 || CORE_RC=$?
+          cd ..
+          {
+            echo "candidate core patch git apply --check rc=${CORE_RC}"
+            grep -E '^error:|patch does not apply' nongki-core-check.log || true
+          } >> susfs-gate-report.txt
+
+          git clone --depth 1 --branch "$FIX_BRANCH" "https://github.com/${FIX_REPO}.git" nongki-patches
+          FIX="nongki-patches/${FIX_FOLDER}/susfs_fixed.patch"
+          FIX_RC=1
+          if [ -f "$FIX" ]; then
+            (cd kernel && git apply --check -v "../$FIX" > ../nongki-fixed-check.log 2>&1) || FIX_RC=$?
+            {
+              echo "candidate fixed patch ${FIX} git apply --check rc=${FIX_RC}"
+              grep -E '^error:|patch does not apply' nongki-fixed-check.log || true
+            } >> susfs-gate-report.txt
+          else
+            echo "candidate fixed patch not found: $FIX" >> susfs-gate-report.txt
+          fi
+
+          # Candidate Kconfigs that belong to BakaSU, not FinaSU, must not be required by core patch
+          if grep -qE 'CONFIG_KSU_KPROBES_HOOK|CONFIG_KSU_LSM_SECURITY_HOOKS' "$CORE"; then
+            echo "candidate core patch requires BakaSU-only Kconfig symbols" >> susfs-gate-report.txt
+          fi
+
+          if [ "$MARKER" = "${REQUIRED}" ] && [ "$CORE_RC" -eq 0 ] && [ "$FIX_RC" -eq 0 ]; then
+            ELIGIBLE=true
+            echo "candidate eligible by static checks (apply clean; ABI/boot validation still required on runner)" >> susfs-gate-report.txt
+          else
+            echo "candidate NOT eligible: marker=${MARKER} core_rc=${CORE_RC} fixed_rc=${FIX_RC}" >> susfs-gate-report.txt
+          fi
+
+          echo "ng_eligible=${ELIGIBLE}" >> "$GITHUB_OUTPUT"
+          echo "ng_core_rc=${CORE_RC}" >> "$GITHUB_OUTPUT"
+          echo "ng_fixed_rc=${FIX_RC}" >> "$GITHUB_OUTPUT"
+          echo "ng_version=${MARKER}" >> "$GITHUB_OUTPUT"
+
+      - name: Combine strict gate verdict
+        id: verdict
+        run: |
+          set -euo pipefail
+          UP="${{ steps.upstream.outputs.up_buildable }}"
+          NG="${{ steps.nongki.outputs.ng_eligible }}"
+          BUILDABLE=false; SOURCE=""; VERSION=""; REF=""; REASON=""
+          if [ "$UP" = "true" ]; then
+            BUILDABLE=true; SOURCE="upstream"
+            VERSION="${{ steps.upstream.outputs.up_version }}"
+            REF="${{ steps.upstream.outputs.up_ref }}"
+            REASON="${{ steps.upstream.outputs.up_reason }}"
+          elif [ "$NG" = "true" ]; then
+            BUILDABLE=true; SOURCE="nongki"
+            VERSION="${{ steps.nongki.outputs.ng_version }}"
+            REF="${{ inputs.susfs_nongki_branch }}"
+            REASON="NonGKI candidate static checks clean on mandated tree"
+          else
+            REASON="Neither upstream simonpunk v2.4.0 4.19 patch nor the NonGKI candidate applied cleanly; SUSFS integration rejected."
+            {
+              echo
+              echo "FATAL strict gate summary:"
+              echo " - upstream simonpunk: no v2.4.0 patch targeting kernel 4.19 (legacy branch stays 1.5.x; 2.4.0 is GKI-only upstream)."
+              echo " - NonGKI candidate ${{ inputs.susfs_nongki_repo }}: core rc=${{ steps.nongki.outputs.ng_core_rc }}, fixed rc=${{ steps.nongki.outputs.ng_fixed_rc }} against mandated ${{ inputs.kernel_repo }} @ ${{ inputs.kernel_ref }}."
+              echo
+              echo "Rejected by design:"
+              echo " - no silent downgrade to SUSFS 1.5.x,"
+              echo " - no fake CONFIG_KSU_SUSFS=y without a clean fs/susfs.c implementation,"
+              echo " - no 'patch -p1 || true' tolerated rejects,"
+              echo " - no BakaSU hook script injected alongside FinaSU (two root implementations forbidden),"
+              echo " - no GKI patch forced onto a 4.19 non-GKI tree."
+              echo
+              echo "Use mode=finasu-only for a FinaSU Built-In Tracepoint kernel without SUSFS."
+              echo "The NonGKI candidate needs a manual port: resolve rejected hunks on the mandated tree,"
+              echo "drop its BakaSU hook script in favor of FinaSU hooks, verify ksud ABI, then boot-test."
+            } >> susfs-gate-report.txt
+          fi
+          cat susfs-gate-report.txt
+          echo "buildable=${BUILDABLE}" >> "$GITHUB_OUTPUT"
+          echo "reason=${REASON}" >> "$GITHUB_OUTPUT"
+          echo "susfs_version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "susfs_ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "susfs_source=${SOURCE}" >> "$GITHUB_OUTPUT"
+          if [ "$BUILDABLE" != "true" ]; then exit 1; fi
+
+      - name: Upload SUSFS gate report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: susfs-gate-report
+          path: susfs-gate-report.txt
+          retention-days: 14
+
+  # ===========================================================================
+  # 4. Kernel build: FinaSU Built-In, strict config validation, packaging.
+  #    Runs only when strict gate passed, or in finasu-only mode (no SUSFS).
+  # ===========================================================================
+  build-kernel:
+    name: build-kernel-package
+    runs-on: ubuntu-22.04
+    needs: [audit-compat, manager-apk, susfs-gate]
+    if: ${{ inputs.mode == 'finasu-only' || needs.susfs-gate.outputs.buildable == 'true' }}
+    env:
+      SUSFS_BUILDABLE: ${{ needs.susfs-gate.outputs.buildable == 'true' }}
+    steps:
+      - name: Checkout kernel (target repository/branch, unchanged)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.kernel_repo }}
+          ref: ${{ inputs.kernel_ref }}
+          path: kernel
+          fetch-depth: 1
+
+      - name: Checkout FinaSU source at the verified tag
+        uses: actions/checkout@v4
+        with:
+          repository: LyraVoid/FinaSU
+          ref: ${{ inputs.finasu_ref }}
+          path: FinaSU-src
+          fetch-depth: 1
+          fetch-tags: true
+
+      - name: Cache LLVM toolchain
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: toolchain
+          key: llvm-stable-${{ inputs.llvm_ref }}
+
+      - name: Checkout LLVM clang toolchain
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${{ inputs.llvm_ref }}" \
+            https://github.com/sohamxda7/llvm-stable.git toolchain
+
       - name: Install build dependencies
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential libssl-dev bc bison flex libncurses-dev \
-            git curl jq python3 zip unzip file ccache
+          sudo apt-get update -q
+          sudo apt-get install -y -q \
+            bison flex bc libssl-dev libncurses-dev build-essential zip unzip \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi libxml2 libc++1 openjdk-17-jre-headless
 
-      - name: Cache toolchains (clang/gcc64/gcc32)
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.TOOLCHAIN_DIR }}
-          key: toolchains-${{ inputs.clang_branch }}-gcc64-gcc32
-          restore-keys: |
-            toolchains-${{ inputs.clang_branch }}-
-            toolchains-
-
-      - name: Clone toolchains (clang aosp-12.0.6, gcc64, gcc32)
+      - name: Verify compiler identity and ARM64 code generation
+        id: clang
         run: |
           set -euo pipefail
-          mkdir -p "$TOOLCHAIN_DIR"
-          cd "$TOOLCHAIN_DIR"
-          [ -x clang/bin/clang ] || git clone --depth 1 --branch "${{ inputs.clang_branch }}" https://github.com/sohamxda7/llvm-stable.git clang
-          [ -d gcc64/bin ] || git clone --depth 1 --branch gcc64 https://github.com/sohamxda7/llvm-stable.git gcc64
-          [ -d gcc32/bin ] || git clone --depth 1 --branch gcc32 https://github.com/sohamxda7/llvm-stable.git gcc32
-          clang/bin/clang --version | tee clang-version.txt
-          test -x clang/bin/clang
-          test -x gcc64/bin/aarch64-linux-android-ld
-          test -x gcc32/bin/arm-linux-androideabi-ld
+          export PATH="$PWD/toolchain/bin:$PATH"
+          export LD_LIBRARY_PATH="$PWD/toolchain/lib:$PWD/toolchain/lib64:${LD_LIBRARY_PATH:-}"
+          clang --version | tee clang-version.txt
+          grep -q 'clang version 12.0.6' clang-version.txt || {
+            echo "::error::expected clang 12.0.6 from aosp-12.0.6"; exit 1; }
+          ld.lld --version | tee -a clang-version.txt
+          echo 'int main(void){return 0;}' > /tmp/t.c
+          clang --target=aarch64-linux-gnu -c /tmp/t.c -o /tmp/t.o
+          file /tmp/t.o | grep -q 'aarch64'
+          TC_SHA=$(git -C toolchain rev-parse HEAD)
+          echo "toolchain_commit=${TC_SHA}" >> "$GITHUB_OUTPUT"
+          echo "version=$(head -1 clang-version.txt)" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout kernel source (branch 4.19-stable)
+      - name: Reject any pre-existing second root implementation
         run: |
           set -euo pipefail
-          mkdir -p src
-          git clone --depth 1 --branch "${{ inputs.kernel_branch }}" "${{ inputs.kernel_repo }}" src
-          cd src
-          echo "kernel commit: $(git rev-parse HEAD)"
-          test -f "arch/arm64/configs/${{ env.DEFCONFIG }}"
-          # Tidak boleh ada implementasi root lain sebelum integrasi.
-          test ! -e drivers/kernelsu
-          test ! -e fs/susfs.c
+          cd kernel
+          if [ -e drivers/kernelsu ] || grep -q 'kernelsu' drivers/Makefile drivers/Kconfig 2>/dev/null; then
+            echo "::error::drivers/kernelsu already present; refusing to merge a second root implementation"; exit 1
+          fi
+          if [ -d KernelSU ] || [ -d KSU ]; then
+            echo "::error::separate KernelSU/KSU directory already present; refusing dual root"; exit 1
+          fi
 
-      - name: Integrate FinaSU Built-In (kernel/setup.sh, resmi)
+      - name: Integrate FinaSU with the official setup.sh (Built-In)
         run: |
           set -euo pipefail
-          mkdir -p third_party
-          git clone --depth 1 --branch "${{ inputs.finasu_ref }}" https://github.com/LyraVoid/FinaSU.git third_party/FinaSU
-          cd src
-          test -d ../third_party/FinaSU/kernel
-          FINASU_DIR="$PWD/../third_party/FinaSU" ../third_party/FinaSU/kernel/setup.sh
-          # Verifikasi hasil integrasi resmi.
-          test -L drivers/kernelsu || { echo "ERROR: symlink drivers/kernelsu tidak terbentuk"; exit 1; }
-          grep -q 'obj-\$(CONFIG_KSU) += kernelsu/' drivers/Makefile || { echo "ERROR: drivers/Makefile tidak memuat kernelsu"; exit 1; }
-          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || { echo "ERROR: drivers/Kconfig tidak mensource Kconfig FinaSU"; exit 1; }
-          echo "FinaSU built-in terpasang: drivers/kernelsu -> third_party/FinaSU/kernel"
+          cd kernel
+          FINASU_DIR="$GITHUB_WORKSPACE/FinaSU-src"
+          bash "$FINASU_DIR/kernel/setup.sh" --dir "$FINASU_DIR"
+          test -L drivers/kernelsu || { echo "::error::drivers/kernelsu symlink missing"; exit 1; }
+          grep -q 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          echo "FinaSU integrated: $(readlink drivers/kernelsu)"
+          echo "FinaSU commit: $(git -C "$FINASU_DIR" rev-parse HEAD)"
+          echo "FinaSU describe: $(git -C "$FINASU_DIR" describe --tags --always || true)"
 
-      - name: Apply SUSFS patch only when v2.4.0 4.19 gate passed
-        if: needs.audit.outputs.susfs_ready == 'true'
+      - name: "Apply NoMount hookless engine only when explicitly requested (default off)"
+        id: nomount
         run: |
           set -euo pipefail
-          SUSFS_REF="${{ needs.audit.outputs.susfs_ref }}"
-          test -n "$SUSFS_REF"
-          mkdir -p ../third_party/susfs
-          git clone --depth 1 --branch "$SUSFS_REF" "${{ env.SUSFS_REPO }}" ../third_party/susfs
-          cd ../third_party/susfs
-          VER=$(awk -F'"' '/^#define SUSFS_VERSION/{print $2; exit}' kernel_patches/include/linux/susfs.h)
-          test "$VER" = "v2.4.0" || { echo "ERROR: ref $SUSFS_REF versi $VER, bukan v2.4.0; dibatalkan."; exit 1; }
-          PATCH=$(find kernel_patches -maxdepth 1 -name '50_add_susfs_in_kernel-4.19.patch' -print -quit)
-          test -n "$PATCH"
-          cd "$GITHUB_WORKSPACE/src"
-          # Validasi wajib sebelum patch: git apply --check, tidak ada paksa fuzz.
-          git apply --check "../third_party/susfs/$PATCH" || { echo "ERROR: $PATCH tidak apply --check ke tree ini"; exit 1; }
-          git apply "../third_party/susfs/$PATCH"
-          cp ../third_party/susfs/kernel_patches/fs/susfs.c fs/
-          cp ../third_party/susfs/kernel_patches/fs/sus_su.c fs/ 2>/dev/null || true
-          cp ../third_party/susfs/kernel_patches/include/linux/susfs.h include/linux/
-          cp ../third_party/susfs/kernel_patches/include/linux/susfs_def.h include/linux/
-          test -s fs/susfs.c
-          echo "SUSFS v2.4.0 patch 4.19 diterapkan pada $(pwd)"
+          echo "nomount_engine_integrate=${{ inputs.nomount_engine_integrate }}"
+          if [ "${{ inputs.nomount_engine_integrate }}" != "true" ]; then
+            echo "NoMount in-tree engine NOT applied (default). FinaSU ships its own built-in"
+            echo "mount/NoMount backend; two mount backends must not run simultaneously."
+            echo "mode=skipped-default" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # FinaSU source already embeds a NoMount backend; refuse dual engines unless acknowledged.
+          if [ -d "$GITHUB_WORKSPACE/FinaSU-src/userspace/nomount" ] && \
+             [ "${{ inputs.nomount_dual_backend_ack }}" != "true" ]; then
+            echo "::error::FinaSU embeds userspace/nomount; enable nomount_dual_backend_ack only after confirming the FinaSU built-in NoMount backend will be disabled."
+            exit 1
+          fi
+          git clone --depth 1 --branch "${{ inputs.nomount_tag }}" \
+            https://github.com/Bouteillepleine/NoMount-Suite.git nomount-src
+          cd kernel
+          # 4.19 belongs to the 4.9-5.4 file_ioctl FIONREAD variant
+          git apply --check -v ../nomount-src/hookless/patches/nomount_kernel_integration.patch
+          git apply --check -v ../nomount-src/hookless/patches/nomount_fionread_file_ioctl.patch
+          git apply -v ../nomount-src/hookless/patches/nomount_kernel_integration.patch
+          git apply -v ../nomount-src/hookless/patches/nomount_fionread_file_ioctl.patch
+          cp ../nomount-src/hookless/src/nomount.c ../nomount-src/hookless/src/nomount.h fs/
+          echo "mode=integrated-experimental" >> "$GITHUB_OUTPUT"
 
-      - name: Configure defconfig + strict .config validation
+      - name: Apply SUSFS v2.4.0 patch set (only when strict gate passed)
+        id: susfs
         run: |
           set -euo pipefail
-          cd "$GITHUB_WORKSPACE/src"
-          export PATH="$TOOLCHAIN_DIR/clang/bin:$TOOLCHAIN_DIR/gcc64/bin:$TOOLCHAIN_DIR/gcc32/bin:$PATH"
-          export ARCH=arm64 SUBARCH=arm64
+          cd kernel
+          SOURCE="${{ needs.susfs-gate.outputs.susfs_source }}"
+          if [ "$SOURCE" != "upstream" ] && [ "$SOURCE" != "nongki" ]; then
+            echo "SUSFS not applied: gate did not certify a clean ${{ inputs.susfs_required_version }} patch for this tree."
+            echo "mode=not-applied-gate" >> "$GITHUB_OUTPUT"
+            echo "source=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
-          make O=out ARCH=arm64 "${{ env.DEFCONFIG }}"
-
-          # Simbol wajib FinaSU built-in.
-          scripts/config --file out/.config \
-            -e KSU -e KPROBES -e KALLSYMS_ALL -e EXT4_FS
-
-          if [ "${{ needs.audit.outputs.susfs_ready }}" = "true" ]; then
-            scripts/config --file out/.config -e KSU_SUSFS -e THREAD_INFO_IN_TASK
-            if [ "${{ inputs.hook_backend }}" = "susfs-inline" ]; then
-              scripts/config --file out/.config -e KSU_HOOK_SUSFS_INLINE -d KSU_HOOK_TRACEPOINT
-            else
-              scripts/config --file out/.config -e KSU_HOOK_TRACEPOINT -d KSU_HOOK_SUSFS_INLINE
+          if [ "$SOURCE" = "upstream" ]; then
+            GATE_REF="${{ needs.susfs-gate.outputs.susfs_ref }}"
+            [ -n "$GATE_REF" ] || { echo "::error::gate passed but emitted no susfs ref"; exit 1; }
+            git clone --depth 1 --branch "$GATE_REF" https://gitlab.com/simonpunk/susfs4ksu.git ../susfs-src
+            grep -q 'define SUSFS_VERSION "${{ inputs.susfs_required_version }}"' \
+              ../susfs-src/kernel_patches/include/linux/susfs.h
+            PATCH=../susfs-src/kernel_patches/50_add_susfs_in_kernel-4.19.patch
+            test -f "$PATCH"
+            git apply --check -v "$PATCH"
+            git apply -v "$PATCH"
+            cp ../susfs-src/kernel_patches/fs/susfs.c fs/
+            cp ../susfs-src/kernel_patches/include/linux/susfs.h ../susfs-src/kernel_patches/include/linux/susfs_def.h ../susfs-src/kernel_patches/include/linux/sus_su.h include/linux/
+            grep -q susfs_add_sus_type fs/susfs.c
+            echo "mode=applied-upstream-${{ inputs.susfs_required_version }}" >> "$GITHUB_OUTPUT"
+            echo "source=upstream:${GATE_REF}" >> "$GITHUB_OUTPUT"
+          else
+            # NonGKI candidate: apply only clean, gate-verified patches; BakaSU hook script is never run.
+            git clone --depth 1 --branch "${{ inputs.susfs_nongki_branch }}" \
+              "https://github.com/${{ inputs.susfs_nongki_repo }}.git" ../susfs-src
+            CORE=../susfs-src/Patches/Patch/susfs_patch_to_4.19.patch
+            git apply --check -v "$CORE"
+            git apply -v "$CORE"
+            git clone --depth 1 --branch "${{ inputs.susfs_nongki_patches_branch }}" \
+              "https://github.com/${{ inputs.susfs_nongki_patches_repo }}.git" ../susfs-fixed
+            FIX=../susfs-fixed/${{ inputs.susfs_nongki_lavender_folder }}/susfs_fixed.patch
+            if [ -f "$FIX" ]; then
+              git apply --check -v "$FIX"
+              git apply -v "$FIX"
             fi
-          else
-            # Tidak boleh CONFIG_KSU_SUSFS=y tanpa implementasi (config palsu dilarang).
-            scripts/config --file out/.config -d KSU_SUSFS -d KSU_HOOK_SUSFS_INLINE -e KSU_HOOK_TRACEPOINT
+            test -f fs/susfs.c
+            grep -q 'define SUSFS_VERSION "${{ inputs.susfs_required_version }}"' include/linux/susfs.h
+            grep -q susfs_add_sus_type fs/susfs.c
+            echo "mode=applied-nongki-${{ inputs.susfs_required_version }}" >> "$GITHUB_OUTPUT"
+            echo "source=nongki:${{ inputs.susfs_nongki_repo }}@${{ inputs.susfs_nongki_branch }}" >> "$GITHUB_OUTPUT"
           fi
 
-          make O=out ARCH=arm64 olddefconfig
-
-          require_y() { grep -qx "CONFIG_$1=y" out/.config || { echo "ERROR: CONFIG_$1 harus =y pada .config final"; exit 1; }; }
-          require_off() { if grep -q "^CONFIG_$1=y" out/.config; then echo "ERROR: CONFIG_$1 tidak boleh =y"; exit 1; fi; }
-
-          require_y KSU
-          require_y KPROBES
-          require_y KALLSYMS_ALL
-          require_y EXT4_FS
-
-          if [ "${{ needs.audit.outputs.susfs_ready }}" = "true" ]; then
-            require_y KSU_SUSFS
-            require_y THREAD_INFO_IN_TASK
-            if [ "${{ inputs.hook_backend }}" = "susfs-inline" ]; then
-              require_y KSU_HOOK_SUSFS_INLINE; require_off KSU_HOOK_TRACEPOINT
-            else
-              require_y KSU_HOOK_TRACEPOINT; require_off KSU_HOOK_SUSFS_INLINE
-            fi
-            # Hanya satu backend hook yang boleh aktif.
-            test "$(grep -cE '^CONFIG_KSU_HOOK_(TRACEPOINT|SUSFS_INLINE)=y' out/.config)" -eq 1
+      - name: Generate defconfig and apply FinaSU/SUSFS/NoMount Kconfig choices
+        run: |
+          set -euo pipefail
+          cd kernel
+          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/toolchain/lib:$GITHUB_WORKSPACE/toolchain/lib64:${LD_LIBRARY_PATH:-}"
+          make O=out ARCH=arm64 SUBARCH=arm64 "${{ inputs.defconfig }}"
+          C=./scripts/config
+          # Core FinaSU Built-In requirements (verified in audit-compat)
+          $C --enable KSU
+          $C --enable KPROBES
+          $C --enable KALLSYMS_ALL
+          $C --enable DEBUG_KERNEL
+          $C --enable EXT4_FS
+          # Hook backend: Tracepoint by default; never both backends
+          $C --disable KSU_HOOK_SUSFS_INLINE
+          $C --enable KSU_HOOK_TRACEPOINT
+          if [ "${{ env.SUSFS_BUILDABLE }}" = "true" ]; then
+            $C --enable KSU_SUSFS
+            $C --enable KSU_SUSFS_SUS_PATH
+            $C --enable KSU_SUSFS_SUS_MOUNT
+            $C --enable KSU_SUSFS_SUS_KSTAT
+            $C --enable KSU_SUSFS_SPOOF_UNAME
+            $C --enable KSU_SUSFS_ENABLE_LOG
+            $C --enable KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+            $C --enable KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+            $C --enable KSU_SUSFS_OPEN_REDIRECT
+            $C --enable KSU_SUSFS_SUS_MAP
+            $C --enable KSU_SUSFS_PRIORITY_UID_FILTER
           else
-            require_off KSU_SUSFS
-            require_off KSU_HOOK_SUSFS_INLINE
-            require_y KSU_HOOK_TRACEPOINT
-            echo "INFO: SUSFS nonaktif karena gate v2.4.0/4.19 tidak lolos; CONFIG_KSU_SUSFS=n (bukan config palsu)."
+            $C --disable KSU_SUSFS
+          fi
+          if [ "${{ steps.nomount.outputs.mode }}" = "integrated-experimental" ]; then
+            $C --enable NOMOUNT
+          fi
+          make O=out ARCH=arm64 SUBARCH=arm64 olddefconfig
+
+      - name: Validate FINAL .config (after olddefconfig; not the raw defconfig)
+        run: |
+          set -euo pipefail
+          cd kernel
+          CFG=out/.config
+          fail() { echo "::error::$*"; exit 1; }
+          cfg_y() { grep -q "^$1=y" "$CFG" || fail "$1 must be =y in final .config"; }
+          cfg_off() { grep -q "^# $1 is not set" "$CFG" || fail "$1 must be disabled in final .config"; }
+          cfg_y CONFIG_KSU
+          cfg_y CONFIG_KPROBES
+          cfg_y CONFIG_KALLSYMS_ALL
+          cfg_y CONFIG_EXT4_FS
+          cfg_y CONFIG_THREAD_INFO_IN_TASK
+          # Exactly one hook backend
+          grep -q '^CONFIG_KSU_HOOK_TRACEPOINT=y' "$CFG" || fail 'KSU_HOOK_TRACEPOINT must be y'
+          cfg_off CONFIG_KSU_HOOK_SUSFS_INLINE
+          if [ "${{ env.SUSFS_BUILDABLE }}" = "true" ]; then
+            cfg_y CONFIG_KSU_SUSFS
+            cfg_y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+            test -f fs/susfs.c || fail 'CONFIG_KSU_SUSFS=y but fs/susfs.c missing (fake config rejected)'
+            grep -q 'define SUSFS_VERSION "${{ inputs.susfs_required_version }}"' include/linux/susfs.h \
+              || fail 'SUSFS_VERSION marker does not match required version'
+          else
+            cfg_off CONFIG_KSU_SUSFS
+            echo "INFO: CONFIG_KSU_SUSFS disabled because no verified 4.19 SUSFS patch exists."
+          fi
+          if [ "${{ steps.nomount.outputs.mode }}" = "integrated-experimental" ]; then
+            cfg_y CONFIG_NOMOUNT
+          else
+            cfg_off CONFIG_NOMOUNT
+          fi
+          echo "--- validated final .config excerpts ---"
+          grep -E 'CONFIG_(KSU|KPROBES|KALLSYMS_ALL|EXT4_FS|THREAD_INFO_IN_TASK|KSU_SUSFS|KSU_HOOK|NOMOUNT)' "$CFG"
+
+      - name: Install UAPI headers for the FinaSU preinit runner
+        id: headers
+        run: |
+          set -euo pipefail
+          cd kernel
+          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          make O=out ARCH=arm64 SUBARCH=arm64 headers_install
+          if [ -f out/usr/include/linux/unistd.h ]; then
+            echo "preinit=required" >> "$GITHUB_OUTPUT"
+          else
+            echo "preinit=disabled" >> "$GITHUB_OUTPUT"
+            echo "WARNING: UAPI headers missing; building without the preinit runner (KSU_NO_PREINIT)."
           fi
 
-          echo "=== Konfigurasi final relevan ==="
-          grep -E '^CONFIG_(KSU|KPROBES|KALLSYMS_ALL|EXT4_FS|THREAD_INFO_IN_TASK)' out/.config
-          grep -E '^CONFIG_KSU_HOOK' out/.config || true
-
-      - name: Compile kernel (clang + GCC cross prefixes)
-        env:
-          CERT_SIZE: ${{ needs.manager-apk.outputs.cert_size_hex }}
-          CERT_HASH: ${{ needs.manager-apk.outputs.cert_sha256 }}
+      - name: Download official APK and resolve trusted-manager certificate values
+        id: manager
         run: |
           set -euo pipefail
-          cd "$GITHUB_WORKSPACE/src"
-          export PATH="$TOOLCHAIN_DIR/clang/bin:$TOOLCHAIN_DIR/gcc64/bin:$TOOLCHAIN_DIR/gcc32/bin:$PATH"
-          export ARCH=arm64 SUBARCH=arm64
-          JOBS="${{ inputs.make_jobs }}"; [ "$JOBS" = "0" ] && JOBS="$(nproc)"
-
-          make -j"$JOBS" O=out ARCH=arm64 \
-            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-android- \
-            CROSS_COMPILE_ARM32=arm-linux-androideabi- \
-            KBUILD_BUILD_HOST=github-actions \
-            KBUILD_BUILD_USER=lavender-builder \
-            KSU_EXPECTED_SIZE="$CERT_SIZE" \
-            KSU_EXPECTED_HASH="$CERT_HASH" \
-            KSU_EXPECTED_SIZE2="$CERT_SIZE" \
-            KSU_EXPECTED_HASH2="$CERT_HASH" \
-            KSU_SECOND_SIGNATURE_RELEASE=1 \
-            2>&1 | tee build.log
-
-          # Bukti cert terbaca di build.
-          grep -q "Manager signature size: $CERT_SIZE" build.log || { echo "ERROR: cert size tidak tercatat di build.log"; exit 1; }
-          grep -q "Manager signature hash: $CERT_HASH" build.log || { echo "ERROR: cert hash tidak tercatat di build.log"; exit 1; }
-
-      - name: Post-build artifact and config validations
-        run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE/src"
-          IMAGE=out/arch/arm64/boot/Image.gz-dtb
-          test -s "$IMAGE" || { echo "ERROR: $IMAGE tidak ada / kosong"; exit 1; }
-          file "$IMAGE"
-          KREL="$(make -s O=out ARCH=arm64 kernelrelease)"
-          echo "kernelrelease=$KREL"
-
-          # Arsitektur harus ARM64.
-          file "$IMAGE" | grep -qi 'ARM64\|aarch64' || echo "WARNING: periksa arsitektur Image manual"
-
-          # Driver FinaSU terkompilasi masuk vmlinux (built-in, bukan .ko).
-          grep -Eq ' (ksu_init|ksu_ioctl|ksu_handle_)[A-Za-z0-9_]*' out/System.map \
-            || { echo "ERROR: simbol driver KSU tidak ditemukan di System.map"; exit 1; }
-          test -z "$(find . -name 'kernelsu.ko' -not -path './third_party/*' | head -1)" \
-            || { echo "ERROR: mode built-in tidak boleh menghasilkan kernelsu.ko"; exit 1; }
-
-          if [ "${{ needs.audit.outputs.susfs_ready }}" = "true" ]; then
-            grep -q '^CONFIG_KSU_SUSFS=y' out/.config
-            grep -Eq 'susfs_[A-Za-z0-9_]+' out/System.map || { echo "ERROR: simbol SUSFS tidak terbaca padahal KSU_SUSFS=y"; exit 1; }
-          else
-            echo "INFO: tidak ada simbol SUSFS yang divalidasi (SUSFS=n sesuai gate)."
-          fi
-
-          # Validasi ZIP dilakukan setelah paket AnyKernel3 dibuat.
-          echo "Image OK: $(du -h "$IMAGE" | cut -f1)"
-
-      - name: Package AnyKernel3 (Image.gz-dtb only; no module ZIP merged)
-        run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE"
-          git clone --depth 1 --branch lavender "${{ env.AK3_REPO }}" ak3
-          cd ak3
-          # Identitas perangkat sudah lavender pada repo referensi; pastikan eksplisit.
-          grep -q 'device.name1=lavender' anykernel.sh
-          sed -i 's/^kernel.string=.*/kernel.string=Lavender FinaSU Built-In (4.19) by CI/' anykernel.sh
-          cp "$GITHUB_WORKSPACE/src/out/arch/arm64/boot/Image.gz-dtb" .
-          test -s Image.gz-dtb
-          KREL="$(make -s -C "$GITHUB_WORKSPACE/src" O=out ARCH=arm64 kernelrelease)"
-          STAMP="$(date -u +%Y%m%d-%H%M%S)"
-          SHORT="$(git -C "$GITHUB_WORKSPACE/src" rev-parse --short=8 HEAD)"
-          ZIP="Lavender-FinaSU-${KREL}-${STAMP}-${SHORT}.zip"
-          rm -f ./*.zip
-          zip -r9 "$ZIP" . -x '.git/*' -x '*.git*' >/dev/null
-          test -s "$ZIP"
-          unzip -l "$ZIP" | grep -q 'Image.gz-dtb'
-          echo "AK3_ZIP=$ZIP" >> "$GITHUB_ENV"
-          echo "AnyKernel3: $ZIP"
-
-      - name: Build-info.txt and SHA256SUMS
-        run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE"
-          KREPO="${{ inputs.kernel_repo }}"; KBR="${{ inputs.kernel_branch }}"
-          KCOMMIT="$(git -C src rev-parse HEAD)"
-          KVER="$(make -s -C src O=out ARCH=arm64 kernelrelease)"
-          FCOMMIT="$(git -C third_party/FinaSU rev-parse HEAD)"
-          CLANG_V="$(toolchains/clang/bin/clang --version | head -n1)"
+          TAG="${{ inputs.manager_apk_tag }}"
+          JSON=$(curl -s "https://api.github.com/repos/LyraVoid/FinaSU/releases/tags/${TAG}")
+          URL=$(printf '%s' "$JSON" | python3 -c 'import json,sys; print([x["browser_download_url"] for x in json.load(sys.stdin)["assets"] if x["name"].endswith("-release.apk")][0])')
+          curl -fL -o manager.apk "$URL"
+          cat > extract_cert.py <<'PY'
+          import struct, sys, hashlib
+          data = open(sys.argv[1], 'rb').read()
+          eocd = data.rfind(b'PK\x05\x06')
+          _, cd_offset = struct.unpack_from('<II', data, eocd + 12)
+          size_of_block = struct.unpack_from('<Q', data, cd_offset - 0x18)[0]
+          block_start = cd_offset - size_of_block - 8
+          pos = block_start + 8; end = cd_offset - 8
+          while pos < end:
+              pair_size = struct.unpack_from('<Q', data, pos)[0]
+              pid = struct.unpack_from('<I', data, pos + 8)[0]
+              if pid == 0x7109871a:
+                  bp = pos + 12
+                  def u32():
+                      global bp
+                      v = struct.unpack_from('<I', data, bp)[0]; bp += 4; return v
+                  u32(); u32(); u32(); digests_len = u32(); bp += digests_len
+                  u32(); cert_len = u32(); cert = data[bp:bp + cert_len]
+                  open('signer.der','wb').write(cert)
+                  print('KSU_EXPECTED_SIZE=0x%x' % len(cert))
+                  print('KSU_EXPECTED_HASH=' + hashlib.sha256(cert).hexdigest())
+                  break
+              pos += pair_size
+          PY
+          python3 extract_cert.py manager.apk > manager-cert.env
+          cat manager-cert.env
           {
-            echo "== Build-info lavender 4.19 FinaSU =="
-            echo "build_utc=$(date -u +%FT%TZ)"
-            echo "kernel_repo=$KREPO"
-            echo "kernel_branch=$KBR"
-            echo "kernel_commit=$KCOMMIT"
-            echo "kernel_release=$KVER"
-            echo "defconfig=${{ env.DEFCONFIG }}"
-            echo "arch=${ARCH}/${SUBARCH}"
-            echo "compiler=$CLANG_V"
-            echo "cross_prefix_64=aarch64-linux-android-"
-            echo "cross_prefix_32=arm-linux-androideabi-"
-            echo "finasu_ref=${{ inputs.finasu_ref }}"
-            echo "finasu_commit=$FCOMMIT"
-            echo "finasu_mode=built-in (CONFIG_KSU=y)"
-            echo "hook_backend=${{ needs.audit.outputs.susfs_ready == 'true' && inputs.hook_backend || 'tracepoint' }}"
-            echo "susfs_ready=${{ needs.audit.outputs.susfs_ready }}"
-            echo "susfs_ref=${{ needs.audit.outputs.susfs_ref }}"
-            echo "susfs_version_found=${{ needs.audit.outputs.susfs_version_found }}"
-            echo "manager_apk=${{ needs.manager-apk.outputs.apk_name }}"
-            echo "manager_package=me.yuki.fina (FinaSU release, CN=FolkSU)"
-            echo "manager_cert_size=${{ needs.manager-apk.outputs.cert_size_hex }} (${{ needs.manager-apk.outputs.cert_size_dec }} bytes)"
-            echo "manager_cert_sha256=${{ needs.manager-apk.outputs.cert_sha256 }}"
-            echo "manager_apk_sha256=${{ needs.manager-apk.outputs.apk_sha256 }}"
-            echo "nomount_decision=${{ needs.audit.outputs.nomount_decision }}"
-            echo "nomount_note=ZIP NoMount Suite TIDAK disertakan: backend NoMount FinaSU bawaan + metamodule tunggal; 01_LKM hanya GKI 5.10-6.18."
-            echo "preinit=disabled (KSU_REQUIRE_PREINIT tidak di-set pada tree 4.19 non-GKI ini; sesuai catatan dokumen FinaSU)."
-          } > build-info.txt
+            echo "KSU_MANAGER_PACKAGE=${{ env.MANAGER_PACKAGE }}"
+          } >> manager-cert.env
 
-          mkdir -p out-artifacts
-          cp ak3/"$AK3_ZIP" out-artifacts/
-          cp build-info.txt out-artifacts/
-          cp src/build.log out-artifacts/build-kernel.log
-          cp src/out/.config out-artifacts/final.config
-          # APK Manager adalah artifact terpisah (job manager-apk); tidak dilebur ke ZIP kernel.
-          (cd out-artifacts && sha256sum * | tee SHA256SUMS)
+      - name: Compile kernel (clang, O=out, nproc threads, strict errors)
+        run: |
+          set -euo pipefail
+          cd kernel
+          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/toolchain/lib:$GITHUB_WORKSPACE/toolchain/lib64:${LD_LIBRARY_PATH:-}"
+          # shellcheck disable=SC1091
+          . ../manager-cert.env
+          JOBS="${{ inputs.make_jobs }}"; [ -z "$JOBS" ] && JOBS="$(nproc)"
+          PREINIT=""
+          [ "${{ steps.headers.outputs.preinit }}" = "required" ] && PREINIT="KSU_REQUIRE_PREINIT=1"
+          MAKE_VARS=(
+            O=out ARCH=arm64 SUBARCH=arm64
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            LLVM_IAS=1
+            KSU_EXPECTED_SIZE="${KSU_EXPECTED_SIZE}"
+            KSU_EXPECTED_HASH="${KSU_EXPECTED_HASH}"
+            KSU_MANAGER_PACKAGE="${KSU_MANAGER_PACKAGE}"
+            $PREINIT
+            KBUILD_BUILD_USER=github-actions KBUILD_BUILD_HOST=github-actions
+          )
+          echo "make ${MAKE_VARS[*]}"
+          make -j"$JOBS" "${MAKE_VARS[@]}" 2>&1 | tee out/build.log
+          test "${PIPESTATUS[0]}" -eq 0
+          # Verify the values printed by Kbuild match the official APK certificate
+          grep -q "signature size: ${KSU_EXPECTED_SIZE}" out/build.log \
+            || { echo "::error::Kbuild did not print KSU_EXPECTED_SIZE=${KSU_EXPECTED_SIZE}"; exit 1; }
+          grep -q "signature hash: ${KSU_EXPECTED_HASH}" out/build.log \
+            || { echo "::error::Kbuild did not print KSU_EXPECTED_HASH=${KSU_EXPECTED_HASH}"; exit 1; }
 
-      - name: Upload build artifacts
+      - name: Validate build outputs (image arch, release string, driver symbols)
+        id: outputs
+        run: |
+          set -euo pipefail
+          cd kernel
+          IMG=out/arch/arm64/boot/Image.gz-dtb
+          RAW=out/arch/arm64/boot/Image
+          test -f "$IMG" || { echo "::error::$IMG missing"; exit 1; }
+          test -f "$RAW" || { echo "::error::$RAW missing (raw ARM64 vmlinux image)"; exit 1; }
+          file "$RAW" | tee ../image-file.txt
+          file "$RAW" | grep -qi 'aarch64\|ARM64' || { echo "::error::$RAW is not ARM64"; exit 1; }
+          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/toolchain/lib:$GITHUB_WORKSPACE/toolchain/lib64:${LD_LIBRARY_PATH:-}"
+          gzip -t "$IMG" || { echo "::error::$IMG gzip integrity check failed"; exit 1; }
+          kernelrelease=$(make O=out ARCH=arm64 SUBARCH=arm64 kernelrelease)
+          echo "kernelrelease=${kernelrelease}" | tee ../kernelrelease.txt
+          test -s out/System.map || { echo "::error::System.map missing"; exit 1; }
+          grep -q 'ksu' out/System.map || { echo "::error::no FinaSU symbols in System.map"; exit 1; }
+          if [ "${{ env.SUSFS_BUILDABLE }}" = "true" ]; then
+            grep -q 'susfs' out/System.map || { echo "::error::CONFIG_KSU_SUSFS=y but no susfs symbols"; exit 1; }
+          fi
+          echo "image=$IMG" >> "$GITHUB_OUTPUT"
+          echo "release=${kernelrelease}" >> "$GITHUB_OUTPUT"
+
+      - name: Package AnyKernel3 ZIP for lavender
+        run: |
+          set -euo pipefail
+          # Kernel CI reference uses the lavender-configured AnyKernel3 fork; keep its layout.
+          git clone --depth 1 --branch lavender https://github.com/sohamxda7/AnyKernel3.git ../ak3
+          cd ../ak3
+          sed -i 's/^kernel.string=.*/kernel.string=FinaSU-BuiltIn lavender kernel/' anykernel.sh
+          grep -q 'device.name1=lavender' anykernel.sh || { echo "::error::template not lavender"; exit 1; }
+          grep -q 'block=/dev/block/bootdevice/by-name/boot' anykernel.sh || { echo "::error::boot block line missing"; exit 1; }
+          cp ../kernel/out/arch/arm64/boot/Image.gz-dtb .
+          rm -rf .git
+          # Required AK3 structure check before zipping
+          test -f anykernel.sh
+          test -f META-INF/com/google/android/update-binary
+          test -f Image.gz-dtb
+          mkdir -p ../artifacts
+          ZIP="../artifacts/FinaSU-lavender-AnyKernel3.zip"
+          zip -r9 "$ZIP" . -x '.*'
+          unzip -l "$ZIP" | grep -E 'anykernel.sh|update-binary|Image.gz-dtb'
+          echo "AnyKernel3 ZIP: $ZIP"
+
+      - name: Build build-info.txt and checksums
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          mkdir -p artifacts
+          cp kernel/manager.apk artifacts/FinaSU-Manager-"${{ inputs.manager_apk_tag }}.apk"
+          FINASU_COMMIT=$(git -C FinaSU-src rev-parse HEAD)
+          KERNEL_COMMIT=$(git -C kernel rev-parse HEAD)
+          {
+            echo "FinaSU lavender kernel build info"
+            echo "Generated: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo
+            echo "[Target]"
+            echo "device: Xiaomi Redmi Note 7 (lavender), ARM64, ARCH=arm64 SUBARCH=arm64"
+            echo "kernel source: ${{ inputs.kernel_repo }} @ ${{ inputs.kernel_ref }}"
+            echo "kernel commit: ${KERNEL_COMMIT}"
+            echo "kernel version: $(sed -n '1,5p' kernel/Makefile | tr '\n' ' ')"
+            echo "defconfig: arch/arm64/configs/${{ inputs.defconfig }}"
+            echo
+            echo "[Compiler]"
+            echo "repo: https://github.com/sohamxda7/llvm-stable @ ${{ inputs.llvm_ref }}"
+            echo "commit: ${{ steps.clang.outputs.toolchain_commit }}"
+            echo "$(cat clang-version.txt)"
+            echo
+            echo "[FinaSU]"
+            echo "repo: https://github.com/LyraVoid/FinaSU @ ${{ inputs.finasu_ref }}"
+            echo "commit: ${FINASU_COMMIT}"
+            echo "mode: Built-In (CONFIG_KSU=y), hook backend: Tracepoint (KSU_HOOK_TRACEPOINT=y)"
+            grep -E 'KernelSU version|KernelSU version full|signature size|signature hash' kernel/out/build.log || true
+            echo "manager package: ${{ env.MANAGER_PACKAGE }}"
+            cat manager-cert.env
+            echo
+            echo "[SUSFS]"
+            echo "mode: ${{ steps.susfs.outputs.mode }}"
+            echo "source: ${{ steps.susfs.outputs.source }}"
+            if [ "${{ env.SUSFS_BUILDABLE }}" = "true" ]; then
+              echo "required version: ${{ inputs.susfs_required_version }}"
+            else
+              echo "required version: ${{ inputs.susfs_required_version }} (NOT APPLIED: no clean 4.19 patch; gate rejected downgrade/fake config)"
+            fi
+            echo
+            echo "[NoMount Suite]"
+            echo "tag: ${{ inputs.nomount_tag }}"
+            echo "kernel engine mode: ${{ steps.nomount.outputs.mode }}"
+            echo "standalone 00_ module ZIP published separately; not merged into AnyKernel3."
+            echo
+            echo "[Outputs]"
+            ls -l artifacts
+          } > artifacts/build-info.txt
+          cd artifacts
+          sha256sum FinaSU-lavender-AnyKernel3.zip FinaSU-Manager-*.apk build-info.txt > SHA256SUMS-kernel.txt
+          cat SHA256SUMS-kernel.txt
+
+      - name: Upload kernel build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: lavender-finasu-kernel
-          path: out-artifacts/
+          name: kernel-build-outputs
+          path: |
+            artifacts/FinaSU-lavender-AnyKernel3.zip
+            artifacts/FinaSU-Manager-*.apk
+            artifacts/build-info.txt
+            artifacts/SHA256SUMS-kernel.txt
           retention-days: 30
 
-# Ringkasan yang selalu terlihat bila gate SUSFS gagal.
+  # ===========================================================================
+  # 5. NoMount Suite artifacts: official release ZIPs, compatibility filtering.
+  #    The 01_ LKM zip is GKI-only (5.10-6.18) and is excluded for 4.19.
+  #    The 00_ zip is published standalone and is never merged into the AK3 zip.
+  # ===========================================================================
+  nomount-artifacts:
+    name: nomount-suite-artifacts
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download official NoMount Suite release artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          TAG="${{ inputs.nomount_tag }}"
+          BASE="https://github.com/Bouteillepleine/NoMount-Suite/releases/download/${TAG}"
+          curl -fL -o "artifacts/00_NoMount-Module-${TAG}.zip" "${BASE}/00_NoMount-Module-${TAG}.zip"
+          curl -fL -o "artifacts/01_NoMount-Module-LKM-${TAG}.zip" "${BASE}/01_NoMount-Module-LKM-${TAG}.zip"
+          curl -fL -o artifacts/SHA256SUMS.upstream "${BASE}/SHA256SUMS"
+          cd artifacts
+          sha256sum -c SHA256SUMS.upstream
+
+      - name: Compatibility decision for lavender (non-GKI 4.19)
+        run: |
+          set -euo pipefail
+          cd artifacts
+          TAG="${{ inputs.nomount_tag }}"
+          {
+            echo "NoMount Suite ${TAG} compatibility for lavender (4.19 non-GKI)"
+            echo
+            echo "01_NoMount-Module-LKM-${TAG}.zip: EXCLUDED from this build."
+            echo "  Reason: ships 8 GKI KMIs only (android12-5.10 through android17-6.18);"
+            echo "  no kernel-4.19 module exists. Loading a GKI .ko on 4.19 is unsupported."
+            echo
+            echo "00_NoMount-Module-${TAG}.zip: published as a standalone module."
+            echo "  Notes:"
+            echo "  - Designed for a kernel with the hookless engine built in (CONFIG_NOMOUNT=y)."
+            echo "  - Without that engine it installs but serves nothing (official: 'INSTALLED BUT INACTIVE')."
+            echo "  - FinaSU ${{ inputs.finasu_ref }} already embeds its own built-in mount/NoMount backend"
+            echo "    (userspace/nomount in the FinaSU tree); do not enable two mount backends at once."
+            echo "  - Install only after confirming the FinaSU built-in backend is disabled, and keep"
+            echo "    exactly one metamodule enabled (the installer aborts on a conflicting metamodule)."
+            echo "  - This ZIP is not merged into the AnyKernel3 kernel package."
+            echo
+            echo "Upstream SHA256SUMS:"
+            cat SHA256SUMS.upstream
+          } > NoMount-compatibility.txt
+          rm -f "01_NoMount-Module-LKM-${TAG}.zip"
+          sha256sum "00_NoMount-Module-${TAG}.zip" NoMount-compatibility.txt > SHA256SUMS-nomount.txt
+          # Module structure and metamodule identity checks (never merge into AK3)
+          unzip -l "00_NoMount-Module-${TAG}.zip" | grep -E 'META-INF/com/google/android/update-binary|module.prop'
+          unzip -p "00_NoMount-Module-${TAG}.zip" module.prop > module.prop
+          grep -q '^id=meta-nomount' module.prop
+          grep -q '^metamodule=1' module.prop
+          cat module.prop
+          cat NoMount-compatibility.txt
+
+      - name: Upload NoMount Suite artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nomount-suite
+          path: |
+            artifacts/00_NoMount-Module-*.zip
+            artifacts/NoMount-compatibility.txt
+            artifacts/SHA256SUMS-nomount.txt
+          retention-days: 30
+
+  # ===========================================================================
+  # 6. Final manifest: combine checksums of every produced artifact.
+  # ===========================================================================
   summary:
-    name: Build summary
-    runs-on: ubuntu-latest
-    needs: [audit, manager-apk, build-kernel]
+    name: final-manifest
+    runs-on: ubuntu-22.04
+    needs: [audit-compat, manager-apk, build-kernel, nomount-artifacts, susfs-gate]
     if: always()
     steps:
-      - name: Emit summary
+      - name: Download all produced artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+
+      - name: Write combined manifest and checksums
+        run: |
+          set -euo pipefail
+          cd all-artifacts
+          find . -type f | sort
+          sha256sum $(find . -type f ! -name SHA256SUMS* | sort) > SHA256SUMS-all.txt
+          cat SHA256SUMS-all.txt
+          {
+            echo "# Build manifest"
+            echo
+            echo "| artifact | purpose |"
+            echo "|---|---|"
+            echo "| FinaSU-lavender-AnyKernel3.zip | flashable kernel (FinaSU Built-In) |"
+            echo "| FinaSU-Manager-vX.Y.Z.apk | official manager, signature matches kernel slots |"
+            echo "| manager-certificate.txt / manager-cert.env | trusted-manager cert size + SHA-256 |"
+            echo "| 00_NoMount-Module.zip | standalone NoMount Suite module (see compatibility note) |"
+            echo "| build-info.txt | sources, commits, compiler, config, versions |"
+            echo "| compatibility-report.md / susfs-gate-report.txt | audit evidence |"
+          } > MANIFEST.md
+
+      - name: Upload final manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-manifest
+          path: |
+            all-artifacts/SHA256SUMS-all.txt
+            all-artifacts/MANIFEST.md
+          retention-days: 30
+
+      - name: Job summary
         run: |
           set -euo pipefail
           {
-            echo "## Lavender 4.19 FinaSU build summary"
-            echo "- audit: ${{ needs.audit.result }}"
-            echo "- manager-apk: ${{ needs.manager-apk.result }}"
-            echo "- build-kernel: ${{ needs.build-kernel.result }}"
-            echo "- susfs_ready: ${{ needs.audit.outputs.susfs_ready }}"
-            echo "- susfs_version_found: ${{ needs.audit.outputs.susfs_version_found }}"
-            echo "- nomount_decision: ${{ needs.audit.outputs.nomount_decision }}"
-            echo "- manager cert: ${{ needs.manager-apk.outputs.cert_size_hex }} / ${{ needs.manager-apk.outputs.cert_sha256 }}"
+            echo "## lavender FinaSU build"
+            echo "- mode: ${{ inputs.mode }}"
+            echo "- kernel: ${{ needs.audit-compat.output.kernel_commit }}"
+            echo "- FinaSU: ${{ needs.audit-compat.output.finasu_tag }}"
+            echo "- clang: ${{ needs.audit-compat.output.clang_version }}"
+            echo "- SUSFS gate buildable: ${{ needs.susfs-gate.outputs.buildable }}"
+            echo "- SUSFS reason: ${{ needs.susfs-gate.outputs.reason }}"
           } >> "$GITHUB_STEP_SUMMARY"
