@@ -1,0 +1,302 @@
+# =============================================================================
+# GitHub Actions: build Xiaomi Redmi Note 7 (lavender) kernel
+# Source : https://github.com/ajoy112/kernel_xiaomi_lavender_4.19 (branch 4.14-staging)
+# Target : Linux 4.14.163, arm64 (SDM660), image arch/arm64/boot/Image.gz-dtb
+# Root   : KernelSU-Next (legacy / non-GKI kprobe path)
+# Hide   : SUSFS 1.4.2-kernel-4.14 (simonpunk/susfs4ksu, GitLab tag)
+# Output : AnyKernel3 flashable zip (TWRP / Kernel Flasher)
+#
+# Catatan penting:
+# - KernelSU-Next non-GKI resmi memakai mode "legacy" (kprobe). Jika device
+#   bootloop karena kprobe, lihat komentar di langkah "Configure kernel".
+# - SUSFS 1.4.2 untuk 4.14 awalnya dibuat untuk KernelSU klasik, jadi 2 fitur
+#   yang butuh internal KSU lama dimatikan di sini:
+#     CONFIG_KSU_SUSFS_SUS_SU=n dan CONFIG_KSU_SUSFS_TRY_UMOUNT=n
+#   Hook kernel (path / mount / kstat / overlayfs / uname spoof) tetap dikompilasi.
+# - Toolchain: GCC 4.9 AOSP prebuilt (LineageOS mirror), paling stabil untuk
+#   kernel CAF msm-4.14.
+# =============================================================================
+
+name: Build lavender (KSU-Next + SUSFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "Defconfig name"
+        required: true
+        default: lavender_defconfig
+      enable_ksu:
+        description: "Integrate KernelSU-Next legacy"
+        type: boolean
+        default: true
+      enable_susfs:
+        description: "Apply SUSFS 4.14 kernel patches"
+        type: boolean
+        default: true
+  push:
+    branches: [4.14-staging, main, master]
+    paths:
+      - ".github/workflows/build.yml"
+      - "arch/arm64/configs/lavender_defconfig"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ARCH: arm64
+  DEFCONFIG: lavender_defconfig
+  # KernelSU-Next: branch "legacy" = dukungan non-GKI (4.14 ke bawah)
+  KSU_SETUP_URL: https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh
+  KSU_BRANCH: legacy
+  # SUSFS patch khusus kernel 4.14
+  SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
+  SUSFS_TAG: 1.4.2-kernel-4.14
+  # GCC 4.9 aarch64 (LineageOS mirror dari AOSP prebuilts)
+  GCC_REPO: https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9
+  GCC_BRANCH: lineage-18.1
+  KERNEL_NAME: lavender-KSU-Next-SUSFS
+
+jobs:
+  build:
+    name: Build Image.gz-dtb + AnyKernel3 zip
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          path: kernel
+          fetch-depth: 1
+
+      - name: Free disk space + 8 GB swap
+        run: |
+          sudo swapoff -a || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev \
+            zip rsync cpio make gcc \
+            git curl python3 python-is-python3
+
+      - name: Clone GCC 4.9 aarch64 toolchain
+        run: |
+          git clone --depth 1 --branch "${{ env.GCC_BRANCH }}" "${{ env.GCC_REPO }}" gcc64
+          test -x gcc64/bin/aarch64-linux-android-gcc
+          echo "CROSS_COMPILE=${GITHUB_WORKSPACE}/gcc64/bin/aarch64-linux-android-" >> "${GITHUB_ENV}"
+          gcc64/bin/aarch64-linux-android-gcc --version | head -1
+
+      # -------------------------------------------------------------------
+      # 1) KernelSU-Next legacy integration (official setup.sh)
+      # -------------------------------------------------------------------
+      - name: Integrate KernelSU-Next (legacy)
+        if: github.event.inputs.enable_ksu != 'false'
+        working-directory: kernel
+        run: |
+          curl -LSs "${{ env.KSU_SETUP_URL }}" | bash -s "${{ env.KSU_BRANCH }}"
+          echo "--- drivers/Makefile ---"
+          tail -3 drivers/Makefile
+          echo "--- drivers/kernelsu -> ---"
+          ls -l drivers/kernelsu | head -1
+
+      # -------------------------------------------------------------------
+      # 2) SUSFS 4.14 patches
+      #    - copy susfs.c / sus_su.c / header
+      #    - patch fs/*, overlayfs/*, include/*, kernel/sys.c
+      #    - adapter KSU-Next:
+      #        * buang include core_hook.h KSU klasik
+      #        * daftarkan susfs_init() via late_initcall
+      #        * sisipkan menu Kconfig CONFIG_KSU_SUSFS* ke drivers/kernelsu/Kconfig
+      # -------------------------------------------------------------------
+      - name: Apply SUSFS patches (4.14)
+        if: >-
+          github.event.inputs.enable_susfs != 'false' &&
+          github.event.inputs.enable_ksu != 'false'
+        working-directory: kernel
+        run: |
+          git clone --depth 1 --branch "${{ env.SUSFS_TAG }}" "${{ env.SUSFS_REPO }}" ../susfs
+
+          cp ../susfs/kernel_patches/fs/susfs.c             fs/susfs.c
+          cp ../susfs/kernel_patches/fs/sus_su.c           fs/sus_su.c
+          cp ../susfs/kernel_patches/include/linux/susfs.h  include/linux/susfs.h
+          cp ../susfs/kernel_patches/include/linux/sus_su.h include/linux/sus_su.h
+
+          patch -p1 --fuzz=3 --batch < ../susfs/kernel_patches/50_add_susfs_in_kernel-4.14.patch
+
+          # susfs.c hanya membutuhkan core_hook.h pada fitur SUS_SU (dimatikan),
+          # jadi baris include itu dibuang agar kompilasi tetap jalan
+          sed -i '\#\.\./drivers/kernelsu/core_hook.h#d' fs/susfs.c
+
+          # daftarkan init susfs (pada KSU klasik dipanggil dari dalam modul KSU)
+          cat >> fs/susfs.c <<'EOF'
+
+          static int __init susfs_legacy_initcall(void)
+          {
+          	susfs_init();
+          	return 0;
+          }
+          late_initcall(susfs_legacy_initcall);
+          EOF
+
+          # sisipkan menu Kconfig SUSFS ke drivers/kernelsu/Kconfig (symlink KSU-Next)
+          python3 - <<'PY'
+          path = "drivers/kernelsu/Kconfig"
+          text = open(path).read()
+          menu = """
+          menu "KernelSU - SUSFS (legacy adapter)"
+          config KSU_SUSFS
+          	bool "KernelSU addon - SUSFS"
+          	depends on KSU
+          	default y
+
+          config KSU_SUSFS_SUS_PATH
+          	bool "Hide suspicious path"
+          	depends on KSU_SUSFS
+          	default y
+
+          config KSU_SUSFS_SUS_MOUNT
+          	bool "Hide suspicious mounts"
+          	depends on KSU_SUSFS
+          	default y
+
+          config KSU_SUSFS_SUS_KSTAT
+          	bool "Spoof suspicious kstat"
+          	depends on KSU_SUSFS
+          	default y
+
+          config KSU_SUSFS_SUS_OVERLAYFS
+          	bool "Spoof overlay kstat and kstatfs"
+          	depends on KSU_SUSFS
+          	default y
+
+          config KSU_SUSFS_SPOOF_UNAME
+          	bool "Spoof uname"
+          	depends on KSU_SUSFS
+          	default y
+
+          config KSU_SUSFS_ENABLE_LOG
+          	bool "Enable susfs kernel log"
+          	depends on KSU_SUSFS
+          	default y
+
+          config KSU_SUSFS_TRY_UMOUNT
+          	bool "Use ksu try_umount (disabled: needs legacy KSU patch)"
+          	depends on KSU_SUSFS
+          	default n
+
+          config KSU_SUSFS_SUS_SU
+          	bool "SUS-SU runtime switch (disabled: needs legacy KSU patch)"
+          	depends on KSU_SUSFS
+          	default n
+          endmenu
+
+          """
+          assert "\nendmenu\n" in text, "endmenu not found in drivers/kernelsu/Kconfig"
+          text = text.replace("\nendmenu\n", "\n" + menu + "endmenu\n", 1)
+          open(path, "w").write(text)
+          print("SUSFS Kconfig inserted into", path)
+          PY
+
+      # -------------------------------------------------------------------
+      # 3) Config fragment
+      #    KSU-Next non-GKI: KPROBES + KSU_KPROBES_HOOK.
+      #    Jika kprobe bermasalah di device (bootloop), alternatif tidak
+      #    tersedia untuk 4.14 (syscall-table hook butuh >= 4.17); pakai
+      #    manual hook patch dari dokumentasi KernelSU-Next non-GKI.
+      # -------------------------------------------------------------------
+      - name: Write KSU + SUSFS config fragment
+        working-directory: kernel
+        run: |
+          cat > ksu_susfs.fragment <<'EOF'
+          CONFIG_KSU=y
+          CONFIG_MODULES=y
+          CONFIG_KPROBES=y
+          CONFIG_KPROBE_EVENTS=y
+          CONFIG_KSU_KPROBES_HOOK=y
+          # CONFIG_KSU_SYSCALL_TABLE_HOOK is not set
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SUS_OVERLAYFS=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          # CONFIG_KSU_SUSFS_TRY_UMOUNT is not set
+          # CONFIG_KSU_SUSFS_SUS_SU is not set
+          EOF
+
+      - name: Configure kernel (defconfig + fragment + olddefconfig)
+        working-directory: kernel
+        env:
+          CROSS_COMPILE: ${{ env.CROSS_COMPILE }}
+        run: |
+          make O=out ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" -j"$(nproc)" "${DEFCONFIG}"
+          cat ksu_susfs.fragment >> out/.config
+          make O=out ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" olddefconfig
+          echo "=== relevant .config symbols ==="
+          grep -E "^#? CONFIG_KSU|^#? CONFIG_KPROBE|CONFIG_OVERLAY_FS=y" out/.config | sort
+
+      # -------------------------------------------------------------------
+      # 4) Build Image.gz-dtb
+      # -------------------------------------------------------------------
+      - name: Build kernel image
+        working-directory: kernel
+        env:
+          CROSS_COMPILE: ${{ env.CROSS_COMPILE }}
+          KBUILD_BUILD_USER: dola
+          KBUILD_BUILD_HOST: github
+        run: |
+          make O=out ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE}" -j"$(nproc)" Image.gz-dtb
+          ls -lh out/arch/arm64/boot/Image.gz-dtb
+          file out/arch/arm64/boot/Image.gz-dtb || true
+
+      # -------------------------------------------------------------------
+      # 5) Package AnyKernel3 zip untuk lavender (A-only, non-slots)
+      # -------------------------------------------------------------------
+      - name: Package AnyKernel3 flashable zip
+        run: |
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ak3
+          cd ak3
+
+          sed -i "s|^kernel.string=.*|kernel.string=Lavender KernelSU-Next + SUSFS|" anykernel.sh
+          sed -i "s|^device.name1=.*|device.name1=lavender|" anykernel.sh
+          sed -i "s|^device.name2=.*|device.name2=Redmi Note 7|" anykernel.sh
+          sed -i "s|^device.name3=.*|device.name3=lavender|" anykernel.sh
+          sed -i "s|^device.name4=.*|device.name4=|" anykernel.sh
+          sed -i "s|^device.name5=.*|device.name5=|" anykernel.sh
+          sed -i "s|^BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|" anykernel.sh
+          sed -i "s|^IS_SLOT_DEVICE=.*|IS_SLOT_DEVICE=0;|" anykernel.sh
+
+          cp ../kernel/out/arch/arm64/boot/Image.gz-dtb .
+          rm -rf .git
+
+          SHORT_SHA="$(git -C ../kernel rev-parse --short HEAD)"
+          ZIP_NAME="${KERNEL_NAME}-$(date +%Y%m%d)-${SHORT_SHA}.zip"
+          zip -r9 "../${ZIP_NAME}" . >/dev/null
+          echo "ZIP_NAME=${ZIP_NAME}" >> "${GITHUB_ENV}"
+          ls -lh "../${ZIP_NAME}"
+
+      - name: Upload AnyKernel3 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.KERNEL_NAME }}
+          path: ${{ github.workspace }}/${{ env.ZIP_NAME }}
+          retention-days: 14
+
+      - name: Upload kernel image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Image.gz-dtb-${{ env.KERNEL_NAME }}
+          path: kernel/out/arch/arm64/boot/Image.gz-dtb
+          retention-days: 14
